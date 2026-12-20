@@ -4,7 +4,7 @@ import CalendarView from './components/CalendarView';
 import VoiceAssistant from './components/VoiceAssistant';
 import MeetingManager from './components/MeetingManager';
 import AdBanner from './components/AdBanner';
-import { format, addDays, subDays, isToday, isSameDay } from 'date-fns';
+import { format, addDays, isToday, isSameDay } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { jsPDF } from 'jspdf';
 import Markdown from 'react-markdown';
@@ -28,7 +28,7 @@ const LANGUAGES = [
 ];
 
 const RarbCodingLogo = () => (
-  <div className="flex flex-col items-center opacity-50 hover:opacity-100 transition-opacity pb-8 mt-12 mb-4">
+  <div className="flex flex-col items-center opacity-100 transition-opacity pb-8 mt-12 mb-4">
     <div className="flex items-center space-x-3 group transform scale-75 origin-top">
       <svg className="w-12 h-12 transition-transform duration-300 group-hover:scale-105" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M10 12 L10 88 L52 88 C72 88 84 74 84 50 C84 26 72 12 52 12 Z" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinejoin="round" />
@@ -38,11 +38,11 @@ const RarbCodingLogo = () => (
         <polygon points="108,24 94,40 116,44" fill="#FFFFFF" />
       </svg>
       <div className="flex flex-col text-left">
-        <span className="text-[9px] text-white/80 uppercase tracking-[0.3em] mb-0.5">Desenvolvido por</span>
+        <span className="text-[9px] text-white uppercase tracking-[0.3em] mb-0.5">Desenvolvido por</span>
         <span className="text-xl font-extrabold tracking-wider font-mono text-white leading-none">
           Rar<span className="text-[#00F2FE]">b</span><span className="relative inline-block border-b-2 border-[#00F2FE] pb-0.5">_CODING</span>
         </span>
-        <span className="text-[8px] tracking-[0.25em] uppercase text-gray-400 font-mono font-bold mt-1">Software Development</span>
+        <span className="text-[8px] tracking-[0.25em] uppercase text-white font-mono font-bold mt-1">Software Development</span>
       </div>
     </div>
   </div>
@@ -1216,43 +1216,58 @@ _Enviado via AGENDEI_`.trim();
     }
   };
 
+  const parseLocalDateStr = (dateStr: string): Date => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, (m || 1) - 1, d || 1);
+  };
+
+  const scheduledAppointmentDates = useMemo(() => {
+    const unique = new Set<string>();
+    for (const a of appointments) {
+      if (a.date && !a.id.startsWith('feriado_') && a.category !== 'Feriado') {
+        unique.add(a.date);
+      }
+    }
+    return Array.from(unique).sort();
+  }, [appointments]);
+
+  const currentDateStr = format(selectedDate, 'yyyy-MM-dd');
+
+  const prevAppointmentDateStr = useMemo(() => {
+    for (let i = scheduledAppointmentDates.length - 1; i >= 0; i--) {
+      if (scheduledAppointmentDates[i] < currentDateStr) {
+        return scheduledAppointmentDates[i];
+      }
+    }
+    return null;
+  }, [scheduledAppointmentDates, currentDateStr]);
+
+  const nextAppointmentDateStr = useMemo(() => {
+    for (let i = 0; i < scheduledAppointmentDates.length; i++) {
+      if (scheduledAppointmentDates[i] > currentDateStr) {
+        return scheduledAppointmentDates[i];
+      }
+    }
+    return null;
+  }, [scheduledAppointmentDates, currentDateStr]);
+
   const handlePrevDay = () => {
-    setSelectedDate(prev => subDays(prev, 1));
+    if (!prevAppointmentDateStr) return;
+    setSelectedDate(parseLocalDateStr(prevAppointmentDateStr));
   };
 
   const handleNextDay = () => {
-    setSelectedDate(prev => addDays(prev, 1));
+    if (!nextAppointmentDateStr) return;
+    setSelectedDate(parseLocalDateStr(nextAppointmentDateStr));
   };
 
   const handleToday = () => {
     setSelectedDate(new Date());
   };
 
-  const handlePrevEventDate = () => {
-    for (let i = 1; i <= 365; i++) {
-      const prevD = subDays(selectedDate, i);
-      const prevStr = format(prevD, 'yyyy-MM-dd');
-      const hasApp = appointments.some(a => a.date === prevStr && !a.id.startsWith('feriado_') && a.category !== 'Feriado');
-      const hasHol = !!getHolidayForDate(prevD);
-      if (hasApp || hasHol) {
-        setSelectedDate(prevD);
-        return;
-      }
-    }
-  };
+  const handlePrevEventDate = handlePrevDay;
 
-  const handleNextEventDate = () => {
-    for (let i = 1; i <= 365; i++) {
-      const nextD = addDays(selectedDate, i);
-      const nextStr = format(nextD, 'yyyy-MM-dd');
-      const hasApp = appointments.some(a => a.date === nextStr && !a.id.startsWith('feriado_') && a.category !== 'Feriado');
-      const hasHol = !!getHolidayForDate(nextD);
-      if (hasApp || hasHol) {
-        setSelectedDate(nextD);
-        return;
-      }
-    }
-  };
+  const handleNextEventDate = handleNextDay;
 
   const activeAppointment = appointments.find(a => a.id === activeAppointmentId) || null;
 
@@ -1290,7 +1305,7 @@ _Enviado via AGENDEI_`.trim();
               ) : recordingTimer?.id === app.id && recordingTimer.isRecording ? (
                 <span className="text-[9px] font-black text-[#EF5350] uppercase bg-[#EF5350]/10 px-1.5 py-0.5 rounded animate-pulse">GRAVANDO</span>
               ) : (
-                <span className="text-[9px] font-black text-white/60 uppercase bg-white/5 px-1.5 py-0.5 rounded">AGENDADO</span>
+                <span className="text-[9px] font-black text-white/85 uppercase bg-white/10 px-1.5 py-0.5 rounded">AGENDADO</span>
               )}
             </div>
 
@@ -1506,7 +1521,7 @@ _Enviado via AGENDEI_`.trim();
                     </button>
                   </>
                 )}
-                <button onClick={openCreateModal} className="w-[46px] h-[46px] sm:w-[55px] sm:h-[55px] bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full btn-press flex items-center justify-center text-white hover:bg-[#FDD835] shadow-md transition-all">
+                <button onClick={openCreateModal} className="w-[46px] h-[46px] sm:w-[55px] sm:h-[55px] bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full btn-press flex items-center justify-center text-white hover:bg-[#FDD835] hover:text-black shadow-md transition-all">
                   <Plus size={23} strokeWidth={3} className="sm:w-7 sm:h-7" />
                 </button>
               </div>
@@ -1577,79 +1592,83 @@ _Enviado via AGENDEI_`.trim();
              <div className="mb-6 space-y-3" data-exclude-download="true">
                {/* Controles Principais de Navegação Dia a Dia */}
                <div className="bg-[#112240] border border-[#233559] rounded-2xl p-2.5 sm:p-3 flex items-center justify-between gap-2 shadow-lg">
-                 <div className="flex items-center gap-1.5">
-                   <button
-                     onClick={handlePrevEventDate}
-                     className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/70 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95"
-                     title="Pular para compromisso ou feriado anterior"
-                   >
-                     <ChevronLeft size={14} />
-                     <span className="hidden md:inline">Evento Ant.</span>
-                   </button>
-                   <button
-                     onClick={handlePrevDay}
-                     className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[#FDD835] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95"
-                     title="Dia Anterior (Voltar)"
-                   >
-                     <ChevronLeft size={18} className="group-hover:-translate-x-0.5 transition-transform" />
-                     <span className="hidden sm:inline">Anterior</span>
-                   </button>
-                 </div>
-
-                 {/* Indicador Central da Data Selecionada */}
-                 <div 
-                   onClick={handleToday}
-                   className="flex flex-col items-center text-center cursor-pointer px-2 py-1 rounded-xl hover:bg-white/5 transition-all"
-                   title="Clique para voltar para Hoje"
-                 >
-                   <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-center">
-                     <span className="text-[13px] sm:text-[15px] font-black text-white uppercase tracking-tight">
-                       {format(selectedDate, "dd 'de' MMMM", { locale: selectedLang.locale })}
-                     </span>
-                     {isToday(selectedDate) && (
-                       <span className="text-[8.5px] bg-[#FDD835] text-black font-black px-1.5 py-0.5 rounded uppercase">
-                         Hoje
-                       </span>
-                     )}
-                     {selectedDayHoliday && (
-                       <span className="text-[8.5px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold px-1.5 py-0.5 rounded uppercase flex items-center gap-0.5">
-                         🇧🇷 Feriado
-                       </span>
-                     )}
-                   </div>
-                   <span className="text-[9.5px] sm:text-[10.5px] font-bold text-white/50 uppercase tracking-wider mt-0.5">
-                     {format(selectedDate, "EEEE, yyyy", { locale: selectedLang.locale })}
-                   </span>
-                 </div>
-
-                 <div className="flex items-center gap-1.5">
-                   {!isToday(selectedDate) && (
+                   <div className="flex items-center gap-1.5">
                      <button
-                       onClick={handleToday}
-                       className="px-2.5 py-1.5 bg-[#FDD835]/15 hover:bg-[#FDD835] text-[#FDD835] hover:text-black rounded-lg border border-[#FDD835]/30 transition-all text-[10px] font-black uppercase tracking-wider active:scale-95"
-                       title="Ir para o dia de hoje"
+                       onClick={handlePrevEventDate}
+                       disabled={!prevAppointmentDateStr}
+                       className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/70 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:active:scale-100"
+                       title={prevAppointmentDateStr ? 'Pular para compromisso anterior' : 'Sem compromisso anterior'}
                      >
-                       Hoje
+                       <ChevronLeft size={14} />
+                       <span className="hidden md:inline">Evento Ant.</span>
                      </button>
-                   )}
-                   <button
-                     onClick={handleNextDay}
-                     className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[#FDD835] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95"
-                     title="Próximo Dia (Avançar)"
+                     <button
+                       onClick={handlePrevDay}
+                       disabled={!prevAppointmentDateStr}
+                       className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[#FDD835] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:hover:text-white disabled:active:scale-100"
+                       title={prevAppointmentDateStr ? 'Compromisso anterior (Voltar)' : 'Sem compromisso anterior'}
+                     >
+                       <ChevronLeft size={18} className={prevAppointmentDateStr ? 'group-hover:-translate-x-0.5 transition-transform' : ''} />
+                       <span className="hidden sm:inline">Anterior</span>
+                     </button>
+                   </div>
+
+                   {/* Indicador Central da Data Selecionada */}
+                   <div 
+                     onClick={handleToday}
+                     className="flex flex-col items-center text-center cursor-pointer px-2 py-1 rounded-xl hover:bg-white/5 transition-all"
+                     title="Clique para voltar para Hoje"
                    >
-                     <span className="hidden sm:inline">Próximo</span>
-                     <ChevronRight size={18} className="group-hover:translate-x-0.5 transition-transform" />
-                   </button>
-                   <button
-                     onClick={handleNextEventDate}
-                     className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/70 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95"
-                     title="Pular para próximo compromisso ou feriado"
-                   >
-                     <span className="hidden md:inline">Próx. Evento</span>
-                     <ChevronRight size={14} />
-                   </button>
+                     <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-center">
+                       <span className="text-[13px] sm:text-[15px] font-black text-white uppercase tracking-tight">
+                         {format(selectedDate, "dd 'de' MMMM", { locale: selectedLang.locale })}
+                       </span>
+                       {isToday(selectedDate) && (
+                         <span className="text-[8.5px] bg-[#FDD835] text-black font-black px-1.5 py-0.5 rounded uppercase">
+                           Hoje
+                         </span>
+                       )}
+                       {selectedDayHoliday && (
+                         <span className="text-[8.5px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold px-1.5 py-0.5 rounded uppercase flex items-center gap-0.5">
+                           🇧🇷 Feriado
+                         </span>
+                       )}
+                     </div>
+                     <span className="text-[9.5px] sm:text-[10.5px] font-bold text-white/50 uppercase tracking-wider mt-0.5">
+                       {format(selectedDate, "EEEE, yyyy", { locale: selectedLang.locale })}
+                     </span>
+                   </div>
+
+                   <div className="flex items-center gap-1.5">
+                     {!isToday(selectedDate) && (
+                       <button
+                         onClick={handleToday}
+                         className="px-2.5 py-1.5 bg-[#FDD835]/15 hover:bg-[#FDD835] text-[#FDD835] hover:text-black rounded-lg border border-[#FDD835]/30 transition-all text-[10px] font-black uppercase tracking-wider active:scale-95"
+                         title="Ir para o dia de hoje"
+                       >
+                         Hoje
+                       </button>
+                     )}
+                     <button
+                       onClick={handleNextDay}
+                       disabled={!nextAppointmentDateStr}
+                       className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[#FDD835] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:hover:text-white disabled:active:scale-100"
+                       title={nextAppointmentDateStr ? 'Próximo compromisso (Avançar)' : 'Sem próximo compromisso'}
+                     >
+                       <span className="hidden sm:inline">Próximo</span>
+                       <ChevronRight size={18} className={nextAppointmentDateStr ? 'group-hover:translate-x-0.5 transition-transform' : ''} />
+                     </button>
+                     <button
+                       onClick={handleNextEventDate}
+                       disabled={!nextAppointmentDateStr}
+                       className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/70 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:active:scale-100"
+                       title={nextAppointmentDateStr ? 'Pular para próximo compromisso' : 'Sem próximo compromisso'}
+                     >
+                       <span className="hidden md:inline">Próx. Evento</span>
+                       <ChevronRight size={14} />
+                     </button>
+                   </div>
                  </div>
-               </div>
 
              </div>
              
@@ -1698,7 +1717,7 @@ _Enviado via AGENDEI_`.trim();
                                <div className="flex items-center gap-3">
                                  <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Status:</span>
                                  <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${
-                                    isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/5 text-white/50'
+                                    isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/10 text-white/85'
                                  }`}>
                                     {isReport ? 'DOCUMENTADO' : 'AGENDADO'}
                                  </span>
@@ -2124,7 +2143,7 @@ _Enviado via AGENDEI_`.trim();
                         }`}
                       >
                         <span className="leading-tight">{opt.label}</span>
-                        <span className={`text-[7px] font-bold ${isActive ? 'text-black/70' : 'text-slate-500'}`}>{opt.badge}</span>
+                        <span className={`text-[7px] font-bold ${isActive ? 'text-black/80' : 'text-white/70'}`}>{opt.badge}</span>
                       </button>
                     );
                   })}
@@ -2141,7 +2160,7 @@ _Enviado via AGENDEI_`.trim();
                   className={`w-full py-3 rounded-xl border-2 flex items-center justify-center gap-2 text-[10px] font-bold uppercase transition-all ${
                     manualForm.callAlert 
                       ? 'border-[#EF5350] bg-[#EF5350]/10 text-[#EF5350]' 
-                      : 'border-[#233559] bg-[#1A2B4C] text-slate-400 hover:border-[#FDD835]/50'
+                      : 'border-[#233559] bg-[#1A2B4C] text-white/85 hover:border-[#FDD835]/50'
                   }`}
                 >
                   <PhoneCall size={14} className={manualForm.callAlert ? 'animate-pulse' : ''} />
@@ -2155,7 +2174,7 @@ _Enviado via AGENDEI_`.trim();
               <div className="flex flex-col gap-3 pt-4">
                 <button type="submit" className="w-full bg-[#FDD835] py-5 rounded-2xl text-[11px] font-black uppercase tracking-widest text-black shadow-lg hover:bg-[#233559] hover:text-white transition-all">Salvar Alterações</button>
                 {editingAppointment && (
-                  <button type="button" onClick={() => handleDeleteAppointment(null, editingAppointment.id)} className="w-full bg-[#1A2B4C] border-2 border-red-50 py-4 rounded-2xl text-[9px] font-black uppercase tracking-widest text-red-500 hover:bg-red-50 transition-all flex items-center justify-center gap-2">
+                  <button type="button" onClick={() => handleDeleteAppointment(null, editingAppointment.id)} className="w-full bg-[#1A2B4C] border-2 border-red-500/40 py-4 rounded-2xl text-[9px] font-black uppercase tracking-widest text-red-500 hover:bg-red-500/20 transition-all flex items-center justify-center gap-2">
                     <Trash2 size={14} /> Excluir ou Cancelar
                   </button>
                 )}
@@ -2239,7 +2258,7 @@ _Enviado via AGENDEI_`.trim();
             )}
 
             {selectedReport && (
-              <div className="space-y-8 pt-2 text-slate-900">
+              <div className="space-y-8 pt-2 text-white">
                 <header className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-black text-[#FDD835] tracking-[0.25em] uppercase bg-[#FDD835]/10 border border-[#FDD835]/30 px-3.5 py-1.5 rounded-full inline-block">
@@ -2315,7 +2334,7 @@ _Enviado via AGENDEI_`.trim();
               <Trash2 size={32} className="text-red-500" />
             </div>
             <h3 className="text-2xl font-black uppercase text-white mb-4">Confirmar Exclusão</h3>
-            <p className="text-[14px] font-bold text-slate-500 mb-8">
+            <p className="text-[14px] font-bold text-white/85 mb-8">
               {deleteConfirmation.type === 'appointment' 
                 ? 'Deseja realmente excluir este compromisso e todos os seus dados?' 
                 : deleteConfirmation.type === 'report'

@@ -382,7 +382,7 @@ const VoiceAssistant: React.FC<VoiceAssistantProps> = ({ onAddAppointment, onFil
               {voiceState === VoiceState.PROCESSING ? 'IA Processando...' : 'IA Ouvindo...'}
             </span>
           </div>
-          <p className="text-[var(--text-main)] text-[11px] sm:text-[12px] font-semibold italic opacity-80 leading-snug line-clamp-2">
+          <p className="text-[var(--text-main)] text-[11px] sm:text-[12px] font-semibold italic opacity-100 leading-snug line-clamp-2">
             {isProcessing ? "Finalizando agendamento..." : (transcription || "Pode falar, estou ouvindo...")}
           </p>
         </div>

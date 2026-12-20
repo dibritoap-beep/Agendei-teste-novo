@@ -339,7 +339,7 @@ ${locationFormatted}, ${fullDateExtenso}.`,
             <div className="flex flex-col items-center mb-8 sm:mb-14">
               <div className="relative">
                 <div className="absolute inset-0 bg-red-500/10 blur-3xl rounded-full scale-150"></div>
-                <div className="text-7xl sm:text-9xl font-black font-mono text-red-600 tracking-tighter mb-2 sm:mb-4 drop-shadow-[0_0_12px_rgba(220,38,38,0.8)] relative">
+                <div className="text-7xl sm:text-9xl font-black font-mono text-red-600 tracking-tighter mb-2 sm:mb-4 relative">
                   {formatTime(timer)}
                 </div>
               </div>
@@ -407,7 +407,7 @@ ${locationFormatted}, ${fullDateExtenso}.`,
                      transcriptRef.current = e.target.value;
                    }}
                    placeholder={micError ? "Digite, cole ou edite as notas da reunião aqui diretamente..." : "Escutando conversa... (Você também pode digitar, colar ou editar os pontos capturados aqui diretamente)"}
-                   className="w-full h-32 sm:h-40 bg-transparent text-white font-bold italic leading-relaxed text-center opacity-90 tracking-tight resize-none border-none focus:ring-0 focus:outline-none text-[16px] sm:text-[18px] custom-scrollbar focus:placeholder-white/30"
+                   className="w-full h-32 sm:h-40 bg-transparent text-white font-bold italic leading-relaxed text-center opacity-100 tracking-tight resize-none border-none focus:ring-0 focus:outline-none text-[16px] sm:text-[18px] custom-scrollbar focus:placeholder-white/70"
                  />
                </div>
             </div>

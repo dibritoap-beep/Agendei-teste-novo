@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
-import { format, addDays, subDays, isToday } from 'date-fns';
+import { format, isToday } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { db } from '../lib/firebase';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
@@ -10,9 +10,10 @@ import {
   ChevronLeft, ChevronRight, Info, RefreshCw, LayoutGrid, List, FileText,
   Home, Share2, X, Smartphone, Download, Check, HelpCircle, ArrowUpRight
 } from 'lucide-react';
+import { applyTheme, getSavedTheme } from '../utils/theme';
 
 const RarbCodingLogo = () => (
-  <div className="flex flex-col items-center opacity-40 hover:opacity-100 transition-opacity pt-24 pb-24 w-full mt-auto">
+  <div className="flex flex-col items-center opacity-100 transition-opacity pt-24 pb-24 w-full mt-auto">
     <div className="flex items-center space-x-3 group transform scale-75 origin-top">
       <svg className="w-12 h-12 transition-transform duration-300 group-hover:scale-105" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M10 12 L10 88 L52 88 C72 88 84 74 84 50 C84 26 72 12 52 12 Z" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinejoin="round" />
@@ -49,6 +50,7 @@ const MirrorView: React.FC = () => {
   const [isStandalone, setIsStandalone] = useState(false);
 
   useEffect(() => {
+    applyTheme(getSavedTheme());
     // Check if running as standalone PWA
     const checkStandalone = () => {
       const standalone = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true;
@@ -143,42 +145,59 @@ const MirrorView: React.FC = () => {
     }
   };
 
-  // Date Navigation Handlers
+  // Date Navigation Handlers (jump directly between scheduled appointment dates)
+  const parseLocalDateStr = (dateStr: string): Date => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, (m || 1) - 1, d || 1);
+  };
+
+  const scheduledAppointmentDates = useMemo(() => {
+    const unique = new Set<string>();
+    for (const a of appointments) {
+      if (a.date && !a.id?.startsWith('feriado_') && a.category !== 'Feriado') {
+        unique.add(a.date);
+      }
+    }
+    return Array.from(unique).sort();
+  }, [appointments]);
+
+  const currentDateStr = format(selectedDate, 'yyyy-MM-dd');
+
+  const prevAppointmentDateStr = useMemo(() => {
+    for (let i = scheduledAppointmentDates.length - 1; i >= 0; i--) {
+      if (scheduledAppointmentDates[i] < currentDateStr) {
+        return scheduledAppointmentDates[i];
+      }
+    }
+    return null;
+  }, [scheduledAppointmentDates, currentDateStr]);
+
+  const nextAppointmentDateStr = useMemo(() => {
+    for (let i = 0; i < scheduledAppointmentDates.length; i++) {
+      if (scheduledAppointmentDates[i] > currentDateStr) {
+        return scheduledAppointmentDates[i];
+      }
+    }
+    return null;
+  }, [scheduledAppointmentDates, currentDateStr]);
+
   const handlePrevDay = () => {
-    setSelectedDate(prev => subDays(prev, 1));
+    if (!prevAppointmentDateStr) return;
+    setSelectedDate(parseLocalDateStr(prevAppointmentDateStr));
   };
 
   const handleNextDay = () => {
-    setSelectedDate(prev => addDays(prev, 1));
+    if (!nextAppointmentDateStr) return;
+    setSelectedDate(parseLocalDateStr(nextAppointmentDateStr));
   };
 
   const handleToday = () => {
     setSelectedDate(new Date());
   };
 
-  const handlePrevEventDate = () => {
-    for (let i = 1; i <= 365; i++) {
-      const prevD = subDays(selectedDate, i);
-      const prevStr = format(prevD, 'yyyy-MM-dd');
-      const hasApp = appointments.some(a => a.date === prevStr);
-      if (hasApp) {
-        setSelectedDate(prevD);
-        return;
-      }
-    }
-  };
+  const handlePrevEventDate = handlePrevDay;
 
-  const handleNextEventDate = () => {
-    for (let i = 1; i <= 365; i++) {
-      const nextD = addDays(selectedDate, i);
-      const nextStr = format(nextD, 'yyyy-MM-dd');
-      const hasApp = appointments.some(a => a.date === nextStr);
-      if (hasApp) {
-        setSelectedDate(nextD);
-        return;
-      }
-    }
-  };
+  const handleNextEventDate = handleNextDay;
 
   useEffect(() => {
     console.log("MirrorView: Conectando ao mirrorId:", mirrorId);
@@ -411,8 +430,9 @@ const MirrorView: React.FC = () => {
               <div className="flex items-center gap-1 sm:gap-1.5">
                 <button
                   onClick={handlePrevEventDate}
-                  className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/80 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 cursor-pointer"
-                  title="Pular para compromisso anterior"
+                  disabled={!prevAppointmentDateStr}
+                  className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/80 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:active:scale-100"
+                  title={prevAppointmentDateStr ? 'Pular para compromisso anterior' : 'Sem compromisso anterior'}
                 >
                   <ChevronLeft size={14} />
                   <span className="hidden sm:inline">Evento Ant.</span>
@@ -420,10 +440,11 @@ const MirrorView: React.FC = () => {
                 </button>
                 <button
                   onClick={handlePrevDay}
-                  className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[var(--brand)] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 cursor-pointer"
-                  title="Dia Anterior (Retardar)"
+                  disabled={!prevAppointmentDateStr}
+                  className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[var(--brand)] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:hover:text-white disabled:active:scale-100"
+                  title={prevAppointmentDateStr ? 'Compromisso anterior (Retardar)' : 'Sem compromisso anterior'}
                 >
-                  <ChevronLeft size={18} className="group-hover:-translate-x-0.5 transition-transform" />
+                  <ChevronLeft size={18} className={prevAppointmentDateStr ? 'group-hover:-translate-x-0.5 transition-transform' : ''} />
                   <span className="hidden xs:inline sm:inline">Anterior</span>
                 </button>
               </div>
@@ -452,16 +473,18 @@ const MirrorView: React.FC = () => {
               <div className="flex items-center gap-1 sm:gap-1.5">
                 <button
                   onClick={handleNextDay}
-                  className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[var(--brand)] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 cursor-pointer"
-                  title="Próximo Dia (Adiantar)"
+                  disabled={!nextAppointmentDateStr}
+                  className="p-2 sm:px-3 sm:py-2 bg-[#1A2B4C] hover:bg-[var(--brand)] hover:text-black text-white rounded-xl border border-white/10 flex items-center gap-1.5 transition-all text-xs font-black uppercase shadow-sm group active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:hover:text-white disabled:active:scale-100"
+                  title={nextAppointmentDateStr ? 'Próximo compromisso (Adiantar)' : 'Sem próximo compromisso'}
                 >
                   <span className="hidden xs:inline sm:inline">Próximo</span>
-                  <ChevronRight size={18} className="group-hover:translate-x-0.5 transition-transform" />
+                  <ChevronRight size={18} className={nextAppointmentDateStr ? 'group-hover:translate-x-0.5 transition-transform' : ''} />
                 </button>
                 <button
                   onClick={handleNextEventDate}
-                  className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/80 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 cursor-pointer"
-                  title="Pular para próximo compromisso"
+                  disabled={!nextAppointmentDateStr}
+                  className="p-2 sm:px-2.5 sm:py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white/80 hover:text-white rounded-xl border border-white/5 transition-all text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1A2B4C] disabled:active:scale-100"
+                  title={nextAppointmentDateStr ? 'Pular para próximo compromisso' : 'Sem próximo compromisso'}
                 >
                   <span className="hidden sm:inline">Próx. Evento</span>
                   <span className="sm:hidden text-[9px]">Próx.</span>

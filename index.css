@@ -3,6 +3,7 @@
 /* ====================================================
    SISTEMA DE TEMAS E REALCE DE CORES - AGENDEI
    Temas: Original, Bordô & Rosé, Amazônico e Golden
+   Foco: Máximo brilho, nitidez e contraste sólido
    ==================================================== */
 
 :root {
@@ -10,13 +11,26 @@
   --theme-surface: #1A2B4C;
   --theme-panel: #112240;
   --theme-border: #233559;
-  --theme-accent: #FDD835;
-  --theme-accent-hover: #FBC02D;
+  --theme-accent: #FFE033;
+  --theme-accent-hover: #FFD000;
   --theme-accent-text: #000000;
+  --theme-accent-soft-text: #FFF3A3;
+  --theme-accent-on-light: #6B4E00;
   --theme-secondary: #0F52BA;
-  --theme-mesh-1: rgba(253, 216, 53, 0.12);
+  --theme-mesh-1: rgba(255, 224, 51, 0.12);
   --theme-mesh-2: rgba(15, 82, 186, 0.22);
   --theme-mesh-3: rgba(17, 34, 64, 0.85);
+  --theme-danger-text: #FFA0A0;
+
+  /* Aliases semânticos usados em MirrorView, VoiceAssistant, BottomNav e SettingsTab */
+  --brand: var(--theme-accent);
+  --bg-card: var(--theme-panel);
+  --bg-panel: var(--theme-panel);
+  --bg-panel-alt: var(--theme-surface);
+  --border-subtle: var(--theme-border);
+  --text-main: #FFFFFF;
+  --text-muted: #E2E8F0;
+  --text-inv: var(--theme-accent-text);
 }
 
 [data-theme="bordo"] {
@@ -24,13 +38,16 @@
   --theme-surface: #2B1224;
   --theme-panel: #3A1831;
   --theme-border: #542245;
-  --theme-accent: #FB7185;
-  --theme-accent-hover: #F43F5E;
+  --theme-accent: #FF8096;
+  --theme-accent-hover: #FF5C77;
   --theme-accent-text: #000000;
+  --theme-accent-soft-text: #FFE4E8;
+  --theme-accent-on-light: #881337;
   --theme-secondary: #9F1239;
-  --theme-mesh-1: rgba(251, 113, 133, 0.18);
+  --theme-mesh-1: rgba(255, 128, 150, 0.18);
   --theme-mesh-2: rgba(159, 18, 57, 0.28);
   --theme-mesh-3: rgba(58, 24, 49, 0.88);
+  --theme-danger-text: #FECACA;
 }
 
 [data-theme="amazonico"] {
@@ -38,13 +55,16 @@
   --theme-surface: #0E2E25;
   --theme-panel: #143D32;
   --theme-border: #1D5344;
-  --theme-accent: #34D399;
-  --theme-accent-hover: #10B981;
+  --theme-accent: #3DF0A8;
+  --theme-accent-hover: #22E595;
   --theme-accent-text: #000000;
+  --theme-accent-soft-text: #D1FAE5;
+  --theme-accent-on-light: #065F46;
   --theme-secondary: #059669;
-  --theme-mesh-1: rgba(52, 211, 153, 0.18);
+  --theme-mesh-1: rgba(61, 240, 168, 0.18);
   --theme-mesh-2: rgba(5, 150, 105, 0.28);
   --theme-mesh-3: rgba(20, 61, 50, 0.88);
+  --theme-danger-text: #FFA8A8;
 }
 
 [data-theme="golden"] {
@@ -52,25 +72,45 @@
   --theme-surface: #251E11;
   --theme-panel: #342918;
   --theme-border: #4D3C22;
-  --theme-accent: #F59E0B;
-  --theme-accent-hover: #D97706;
+  --theme-accent: #FFB020;
+  --theme-accent-hover: #FFA000;
   --theme-accent-text: #000000;
+  --theme-accent-soft-text: #FEF0C7;
+  --theme-accent-on-light: #78350F;
   --theme-secondary: #B45309;
-  --theme-mesh-1: rgba(245, 158, 11, 0.20);
+  --theme-mesh-1: rgba(255, 176, 32, 0.20);
   --theme-mesh-2: rgba(180, 83, 9, 0.26);
   --theme-mesh-3: rgba(52, 41, 24, 0.88);
+  --theme-danger-text: #FFA8A8;
 }
 
-/* Global Styles */
-body {
+/* Global Styles — Nitidez máxima no computador (subpixel sem ofuscamento) */
+html, body {
   margin: 0;
   padding: 0;
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  -webkit-font-smoothing: subpixel-antialiased;
+  -moz-osx-font-smoothing: auto;
+  text-rendering: geometricPrecision;
   background-color: var(--theme-bg, #0A1931);
-  color: white;
+  color: #FFFFFF;
+  color-scheme: dark;
   transition: background-color 0.3s ease;
+}
+
+/* Placeholders nítidos e sólidos */
+input::placeholder,
+textarea::placeholder {
+  color: #CBD5E1;
+  opacity: 1;
+}
+
+.bg-\[\#FFF8D6\] input::placeholder,
+.bg-\[\#FFF8D6\] textarea::placeholder,
+.bg-\[\#FEF9C3\] input::placeholder,
+.bg-\[\#FEF9C3\] textarea::placeholder {
+  color: #334155 !important;
+  opacity: 1 !important;
 }
 
 /* Fundo com Malha Radial Dinâmica */
@@ -97,142 +137,370 @@ body {
 }
 
 /* ====================================================
-   REGRAS DE REALCE PARA TEMAS ALTERNATIVOS
-   (Aplicam-se quando o tema não for 'original')
+   REGRAS EXATAS PARA TEMAS ALTERNATIVOS
+   (Usa seletores de classe exatos — nunca substring —
+    para preservar opacidades /10 /15 /20 e estados :hover)
    ==================================================== */
 
-[data-theme="bordo"] [class*="bg-[#0A1931]"],
-[data-theme="bordo"] [class*="bg-[#0A1526]"],
-[data-theme="amazonico"] [class*="bg-[#0A1931]"],
-[data-theme="amazonico"] [class*="bg-[#0A1526]"],
-[data-theme="golden"] [class*="bg-[#0A1931]"],
-[data-theme="golden"] [class*="bg-[#0A1526]"] {
+/* Fundos principais */
+[data-theme="bordo"] .bg-\[\#0A1931\],
+[data-theme="bordo"] .bg-\[\#0A1526\],
+[data-theme="amazonico"] .bg-\[\#0A1931\],
+[data-theme="amazonico"] .bg-\[\#0A1526\],
+[data-theme="golden"] .bg-\[\#0A1931\],
+[data-theme="golden"] .bg-\[\#0A1526\] {
   background-color: var(--theme-bg) !important;
 }
 
-[data-theme="bordo"] [class*="bg-[#1A2B4C]"],
-[data-theme="amazonico"] [class*="bg-[#1A2B4C]"],
-[data-theme="golden"] [class*="bg-[#1A2B4C]"] {
+[data-theme="bordo"] .hover\:bg-\[\#0A1931\]:hover,
+[data-theme="amazonico"] .hover\:bg-\[\#0A1931\]:hover,
+[data-theme="golden"] .hover\:bg-\[\#0A1931\]:hover {
+  background-color: var(--theme-bg) !important;
+}
+
+/* Superfícies secundárias */
+[data-theme="bordo"] .bg-\[\#1A2B4C\],
+[data-theme="amazonico"] .bg-\[\#1A2B4C\],
+[data-theme="golden"] .bg-\[\#1A2B4C\] {
   background-color: var(--theme-surface) !important;
 }
 
-[data-theme="bordo"] [class*="bg-[#112240]"],
-[data-theme="amazonico"] [class*="bg-[#112240]"],
-[data-theme="golden"] [class*="bg-[#112240]"] {
+[data-theme="bordo"] .hover\:bg-\[\#1A2B4C\]:hover,
+[data-theme="amazonico"] .hover\:bg-\[\#1A2B4C\]:hover,
+[data-theme="golden"] .hover\:bg-\[\#1A2B4C\]:hover {
+  background-color: var(--theme-surface) !important;
+}
+
+[data-theme="bordo"] .hover\:bg-\[\#1A2B4C\]\/40:hover,
+[data-theme="amazonico"] .hover\:bg-\[\#1A2B4C\]\/40:hover,
+[data-theme="golden"] .hover\:bg-\[\#1A2B4C\]\/40:hover {
+  background-color: color-mix(in srgb, var(--theme-surface) 45%, transparent) !important;
+}
+
+/* Painéis */
+[data-theme="bordo"] .bg-\[\#112240\],
+[data-theme="amazonico"] .bg-\[\#112240\],
+[data-theme="golden"] .bg-\[\#112240\] {
   background-color: var(--theme-panel) !important;
 }
 
-[data-theme="bordo"] [class*="border-[#233559]"],
-[data-theme="bordo"] [class*="border-[#1A2B4C]"],
-[data-theme="amazonico"] [class*="border-[#233559]"],
-[data-theme="amazonico"] [class*="border-[#1A2B4C]"],
-[data-theme="golden"] [class*="border-[#233559]"],
-[data-theme="golden"] [class*="border-[#1A2B4C]"] {
+[data-theme="bordo"] .bg-\[\#112240\]\/80,
+[data-theme="amazonico"] .bg-\[\#112240\]\/80,
+[data-theme="golden"] .bg-\[\#112240\]\/80 {
+  background-color: color-mix(in srgb, var(--theme-panel) 80%, transparent) !important;
+}
+
+[data-theme="bordo"] .bg-\[\#112240\]\/60,
+[data-theme="amazonico"] .bg-\[\#112240\]\/60,
+[data-theme="golden"] .bg-\[\#112240\]\/60 {
+  background-color: color-mix(in srgb, var(--theme-panel) 60%, transparent) !important;
+}
+
+[data-theme="bordo"] .hover\:bg-\[\#112240\]:hover,
+[data-theme="amazonico"] .hover\:bg-\[\#112240\]:hover,
+[data-theme="golden"] .hover\:bg-\[\#112240\]:hover {
+  background-color: var(--theme-panel) !important;
+}
+
+[data-theme="bordo"] .hover\:bg-\[\#233559\]:hover,
+[data-theme="amazonico"] .hover\:bg-\[\#233559\]:hover,
+[data-theme="golden"] .hover\:bg-\[\#233559\]:hover {
+  background-color: var(--theme-border) !important;
+}
+
+/* Gradiente do card de Feriado Nacional */
+[data-theme="bordo"] .via-\[\#112240\],
+[data-theme="amazonico"] .via-\[\#112240\],
+[data-theme="golden"] .via-\[\#112240\] {
+  --tw-gradient-via: var(--theme-panel) !important;
+}
+
+[data-theme="bordo"] .to-\[\#0A1931\],
+[data-theme="amazonico"] .to-\[\#0A1931\],
+[data-theme="golden"] .to-\[\#0A1931\] {
+  --tw-gradient-to: var(--theme-bg) !important;
+}
+
+/* Bordas estruturais */
+[data-theme="bordo"] .border-\[\#233559\],
+[data-theme="bordo"] .border-\[\#112240\],
+[data-theme="amazonico"] .border-\[\#233559\],
+[data-theme="amazonico"] .border-\[\#112240\],
+[data-theme="golden"] .border-\[\#233559\],
+[data-theme="golden"] .border-\[\#112240\] {
   border-color: var(--theme-border) !important;
 }
 
-/* Realce Principal (Botões, Badges, Ícones, Títulos) */
-[data-theme="bordo"] [class*="bg-[#FDD835]"],
-[data-theme="bordo"] [class*="bg-[#FFD700]"],
-[data-theme="bordo"] [class*="bg-[#B8860B]"],
-[data-theme="amazonico"] [class*="bg-[#FDD835]"],
-[data-theme="amazonico"] [class*="bg-[#FFD700]"],
-[data-theme="amazonico"] [class*="bg-[#B8860B]"],
-[data-theme="golden"] [class*="bg-[#FDD835]"],
-[data-theme="golden"] [class*="bg-[#FFD700]"],
-[data-theme="golden"] [class*="bg-[#B8860B]"] {
+/* ====================================================
+   REALCE SÓLIDO (Botões/Selos Cheios -> Fundo Accent + Letra Preta #000)
+   Contraste WCAG AAA em todos os 4 temas:
+   Original: 15.96:1 | Bordô: 8.78:1 | Amazônico: 14.23:1 | Golden: 11.48:1
+   ==================================================== */
+[data-theme] .bg-\[\#FDD835\],
+[data-theme] .bg-\[\#FFD700\],
+[data-theme] .bg-\[\#B8860B\],
+[data-theme] .bg-\[var\(--brand\)\] {
   background-color: var(--theme-accent) !important;
   color: #000000 !important;
 }
 
-/* Garante legibilidade do texto dentro de qualquer botão ou badge com a cor de destaque */
-[data-theme] [class*="bg-[#FDD835]"] *,
-[data-theme] [class*="bg-[#FFD700]"] *,
-[data-theme] [class*="bg-[#B8860B]"] * {
+/* Garante texto e ícones pretos nítidos dentro de qualquer fundo sólido de destaque */
+[data-theme] .bg-\[\#FDD835\] *,
+[data-theme] .bg-\[\#FFD700\] *,
+[data-theme] .bg-\[\#B8860B\] *,
+[data-theme] .bg-\[var\(--brand\)\] * {
   color: #000000 !important;
 }
 
-[data-theme="bordo"] [class*="text-[#FDD835]"],
-[data-theme="bordo"] [class*="text-[#FFD700]"],
-[data-theme="bordo"] [class*="text-[#B8860B]"],
-[data-theme="amazonico"] [class*="text-[#FDD835]"],
-[data-theme="amazonico"] [class*="text-[#FFD700]"],
-[data-theme="amazonico"] [class*="text-[#B8860B]"],
-[data-theme="golden"] [class*="text-[#FDD835]"],
-[data-theme="golden"] [class*="text-[#FFD700]"],
-[data-theme="golden"] [class*="text-[#B8860B]"] {
-  color: var(--theme-accent) !important;
+/* Exceção: quando botão de destaque tiver hover escuro explícito */
+[data-theme] .bg-\[\#FDD835\].hover\:bg-\[\#233559\]:hover,
+[data-theme] .bg-\[\#FDD835\].hover\:bg-\[\#233559\]:hover * {
+  background-color: var(--theme-border) !important;
+  color: #FFFFFF !important;
 }
 
-[data-theme="bordo"] [class*="border-[#FDD835]"],
-[data-theme="bordo"] [class*="border-[#FFD700]"],
-[data-theme="bordo"] [class*="border-[#B8860B]"],
-[data-theme="amazonico"] [class*="border-[#FDD835]"],
-[data-theme="amazonico"] [class*="border-[#FFD700]"],
-[data-theme="amazonico"] [class*="border-[#B8860B]"],
-[data-theme="golden"] [class*="border-[#FDD835]"],
-[data-theme="golden"] [class*="border-[#FFD700]"],
-[data-theme="golden"] [class*="border-[#B8860B]"] {
-  border-color: var(--theme-accent) !important;
+[data-theme] .bg-\[\#FDD835\].hover\:bg-white:hover,
+[data-theme] .bg-\[\#FDD835\].hover\:bg-white:hover * {
+  background-color: #FFFFFF !important;
+  color: #000000 !important;
+}
+
+[data-theme] .bg-\[\#FDD835\].hover\:bg-\[\#ffe566\]:hover,
+[data-theme] .bg-\[\#FDD835\].hover\:bg-\[\#ffe566\]:hover * {
+  background-color: var(--theme-accent-hover) !important;
+  color: #000000 !important;
+}
+
+/* Hover sólido de botões escuros que viram destaque (ex: Anterior, Próximo, +, Compartilhar) */
+[data-theme] .hover\:bg-\[\#FDD835\]:hover,
+[data-theme] .hover\:bg-\[\#FFD700\]:hover,
+[data-theme] .hover\:bg-\[var\(--brand\)\]:hover {
+  background-color: var(--theme-accent) !important;
+  color: #000000 !important;
+}
+
+[data-theme] .hover\:bg-\[\#FDD835\]:hover *,
+[data-theme] .hover\:bg-\[\#FFD700\]:hover *,
+[data-theme] .hover\:bg-\[var\(--brand\)\]:hover * {
+  color: #000000 !important;
 }
 
 /* ====================================================
-   GARANTIA DE CONTRASTE E VISIBILIDADE DAS LETRAS
-   (Evita que textos fiquem apagados nos temas escuros)
+   SELOS / FUNDOS TRANSLÚCIDOS DE DESTAQUE
+   Mantêm a transparência suave do fundo e usam texto
+   SÓLIDO, brilhante e de alto contraste (--theme-accent-soft-text)
+   sobre fundos escuros, e escuro (--theme-accent-on-light)
+   sobre cartões claros (#FFF8D6 / #FEF9C3).
+   ==================================================== */
+[data-theme] .bg-\[\#FDD835\]\/5 {
+  background-color: color-mix(in srgb, var(--theme-accent) 9%, transparent) !important;
+}
+
+[data-theme] .bg-\[\#FDD835\]\/10 {
+  background-color: color-mix(in srgb, var(--theme-accent) 14%, transparent) !important;
+}
+
+[data-theme] .bg-\[\#FDD835\]\/15 {
+  background-color: color-mix(in srgb, var(--theme-accent) 16%, transparent) !important;
+}
+
+[data-theme] .bg-\[\#FDD835\]\/20 {
+  background-color: color-mix(in srgb, var(--theme-accent) 20%, transparent) !important;
+}
+
+[data-theme] .bg-\[\#B8860B\]\/10 {
+  background-color: color-mix(in srgb, var(--theme-accent-on-light) 12%, transparent) !important;
+}
+
+/* Textos dentro de selos translúcidos em superfícies escuras (ex: DOCUMENTADO, 24h Pré-Programado) */
+[data-theme] .bg-\[\#FDD835\]\/10.text-\[\#FDD835\],
+[data-theme] .bg-\[\#FDD835\]\/15.text-\[\#FDD835\],
+[data-theme] .bg-\[\#FDD835\]\/20.text-\[\#FDD835\],
+[data-theme] .bg-\[var\(--brand\)\]\/10.text-\[var\(--brand\)\],
+[data-theme] .bg-\[var\(--brand\)\]\/15.text-\[var\(--brand\)\],
+[data-theme] .bg-\[var\(--brand\)\]\/20.text-\[var\(--brand\)\] {
+  color: var(--theme-accent-soft-text) !important;
+}
+
+/* Hover de botões translúcidos que ficam sólidos mantém letra preta */
+[data-theme] .bg-\[\#FDD835\]\/15.hover\:bg-\[\#FDD835\]:hover,
+[data-theme] .bg-\[\#FDD835\]\/15.hover\:bg-\[\#FDD835\]:hover * {
+  background-color: var(--theme-accent) !important;
+  color: #000000 !important;
+}
+
+/* Texto de destaque puro — cor cheia, luminosa e viva */
+[data-theme] .text-\[\#FDD835\],
+[data-theme] .text-\[\#FFD700\] {
+  color: var(--theme-accent) !important;
+}
+
+[data-theme] .hover\:text-\[\#FDD835\]:hover,
+[data-theme] .group:hover .group-hover\:text-\[\#FDD835\] {
+  color: var(--theme-accent) !important;
+}
+
+[data-theme] .text-\[\#FDD835\]\/20,
+[data-theme] .text-\[\#FDD835\]\/40 {
+  color: var(--theme-accent) !important;
+}
+
+/* Mantém contraste sólido máximo nos cartões claros (#FFF8D6 e #FEF9C3) */
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#B8860B\],
+[data-theme] .bg-\[\#FEF9C3\] .text-\[\#B8860B\] {
+  color: var(--theme-accent-on-light) !important;
+}
+
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#0A1931\],
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#0A1931\]\/40,
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#0A1931\]\/60,
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#0A1931\]\/80 {
+  color: #0A1931 !important;
+}
+
+/* Bordas e anéis de destaque */
+[data-theme] .border-\[\#FDD835\],
+[data-theme] .border-\[\#FFD700\] {
+  border-color: var(--theme-accent) !important;
+}
+
+[data-theme] .border-t-\[\#FDD835\],
+[data-theme] .border-t-\[\#D4AF37\] {
+  border-top-color: var(--theme-accent) !important;
+}
+
+[data-theme] .border-l-\[\#FDD835\] {
+  border-left-color: var(--theme-accent) !important;
+}
+
+[data-theme] .border-\[\#FDD835\]\/20 {
+  border-color: color-mix(in srgb, var(--theme-accent) 32%, transparent) !important;
+}
+
+[data-theme] .border-\[\#FDD835\]\/30,
+[data-theme] .border-\[\#FFD700\]\/30 {
+  border-color: color-mix(in srgb, var(--theme-accent) 45%, transparent) !important;
+}
+
+[data-theme] .border-\[\#FDD835\]\/50 {
+  border-color: color-mix(in srgb, var(--theme-accent) 60%, transparent) !important;
+}
+
+[data-theme] .border-\[\#B8860B\]\/20 {
+  border-color: color-mix(in srgb, var(--theme-accent-on-light) 40%, transparent) !important;
+}
+
+[data-theme] .border-\[\#FFD700\]\/10 {
+  border-color: color-mix(in srgb, var(--theme-accent) 22%, transparent) !important;
+}
+
+[data-theme] .hover\:border-\[\#FDD835\]:hover,
+[data-theme] .focus\:border-\[\#FDD835\]:focus {
+  border-color: var(--theme-accent) !important;
+}
+
+[data-theme] .hover\:border-\[\#FDD835\]\/50:hover {
+  border-color: color-mix(in srgb, var(--theme-accent) 60%, transparent) !important;
+}
+
+[data-theme] .ring-\[\#FDD835\] {
+  --tw-ring-color: var(--theme-accent) !important;
+}
+
+/* ====================================================
+   LETRAS ACESAS — COR CHEIA E SÓLIDA (SEM TRANSPARÊNCIA)
+   Zero texto cinza apagado ou ofuscado nos 4 temas!
    ==================================================== */
 
-/* Textos secundários esmaecidos (white/40, white/50, white/60, text-slate-400) */
-[data-theme] [class*="text-white/30"],
-[data-theme] [class*="text-white/40"] {
-  color: rgba(255, 255, 255, 0.72) !important;
+/* Rótulos secundários em superfícies escuras: branco-prata sólido (#E2E8F0) */
+[data-theme] .text-white\/30,
+[data-theme] .text-white\/40,
+[data-theme] .text-white\/50,
+[data-theme] .text-slate-400,
+[data-theme] .text-slate-500,
+[data-theme] .text-gray-400 {
+  color: #E2E8F0 !important;
 }
 
-[data-theme] [class*="text-white/50"],
-[data-theme] [class*="text-white/60"],
-[data-theme] [class*="text-slate-400"],
-[data-theme] [class*="text-blue-300"] {
-  color: rgba(255, 255, 255, 0.88) !important;
-}
-
-[data-theme] [class*="text-blue-200"],
-[data-theme] [class*="text-blue-100"] {
-  color: rgba(255, 255, 255, 0.95) !important;
-}
-
-/* Botões com fundo de superfície (ex: Evento Ant., Próx. Evento) */
-[data-theme] .bg-\[\#1A2B4C\],
-[data-theme] .bg-\[\#112240\],
-[data-theme] .bg-\[\#0A1526\] {
+/* Textos de conteúdo, subtítulos, menus e valores: branco puro sólido (#FFFFFF) */
+[data-theme] .text-white\/60,
+[data-theme] .text-white\/70,
+[data-theme] .text-white\/80,
+[data-theme] .text-white\/85,
+[data-theme] .text-white\/90,
+[data-theme] .text-slate-200,
+[data-theme] .text-slate-300,
+[data-theme] .text-blue-100,
+[data-theme] .text-blue-200,
+[data-theme] .text-blue-300 {
   color: #FFFFFF !important;
 }
 
-[data-theme] .bg-\[\#1A2B4C\] span,
-[data-theme] .bg-\[\#112240\] span,
-[data-theme] .bg-\[\#0A1526\] span {
-  color: #FFFFFF !important;
+/* Ícones azuis claros nítidos e vivos */
+[data-theme] .text-blue-400 {
+  color: #BAE6FD !important;
 }
 
-/* Botões de Ação com borda */
-[data-theme] [class*="border-white/5"],
-[data-theme] [class*="border-white/10"] {
-  border-color: rgba(255, 255, 255, 0.18) !important;
+/* Menu inferior inativo: branco-gelo sólido e nítido */
+[data-theme] nav .text-\[\#9E9E9E\] {
+  color: #E5E7EB !important;
 }
 
-/* Sombra e Efeito da Logo AGENDEI nos Temas */
-[data-theme="bordo"] .logo-executive {
-  color: var(--theme-accent) !important;
-  text-shadow: 0 0 25px rgba(251, 113, 133, 0.45) !important;
-}
-[data-theme="amazonico"] .logo-executive {
-  color: var(--theme-accent) !important;
-  text-shadow: 0 0 25px rgba(52, 211, 153, 0.45) !important;
-}
-[data-theme="golden"] .logo-executive {
-  color: var(--theme-accent) !important;
-  text-shadow: 0 0 25px rgba(245, 158, 11, 0.45) !important;
+/* Selos e textos verdes em superfícies escuras */
+[data-theme] .text-emerald-300,
+[data-theme] .text-emerald-400 {
+  color: #A7F3D0 !important;
 }
 
-/* Markdown Styles */
+/* Selos amarelos em superfícies escuras */
+[data-theme] .text-yellow-300 {
+  color: #FEF08A !important;
+}
+
+/* Textos de alerta/perigo em superfícies escuras — sólido e luminoso */
+[data-theme] .text-red-500,
+[data-theme] .text-red-500\/50,
+[data-theme] .text-\[\#EF5350\] {
+  color: var(--theme-danger-text) !important;
+}
+
+/* Cartões claros (#FEF9C3 / #FFF8D6): preto sólido / vermelho escuro sólido */
+[data-theme] .bg-\[\#FEF9C3\] .text-\[\#EF5350\],
+[data-theme] .bg-\[\#FFF8D6\] .text-\[\#EF5350\] {
+  color: #B91C1C !important;
+}
+
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/30,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/40,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/50,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/60,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/70,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/80,
+[data-theme] .bg-\[\#FEF9C3\] .text-black\/90 {
+  color: #000000 !important;
+}
+
+/* Botões claros de exclusão (bg-red-50) mantêm vermelho escuro nítido */
+[data-theme] .bg-red-50 .text-red-500,
+[data-theme] .bg-red-50.text-red-500 {
+  color: #B91C1C !important;
+}
+
+/* Botões de Ação com borda visível */
+[data-theme] .border-white\/5,
+[data-theme] .border-white\/10 {
+  border-color: rgba(255, 255, 255, 0.25) !important;
+}
+
+/* Logo AGENDEI — cor viva e ZERO sombra borrada em todos os 4 temas */
+.logo-executive,
+[data-theme] .logo-executive {
+  color: var(--theme-accent) !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
+/* Markdown Styles — cor cheia e nítida sem transparência */
 .markdown-body h1 {
   font-size: 1.15rem;
   font-weight: 900;
@@ -241,13 +509,12 @@ body {
   margin-bottom: 0.5rem;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  opacity: 0.95;
 }
 
 .markdown-body h2 {
   font-size: 1.35rem;
   font-weight: 900;
-  color: var(--theme-accent, #FFD700);
+  color: var(--theme-accent, #FFE033);
   margin-top: 0.5rem;
   margin-bottom: 1rem;
   text-transform: uppercase;
@@ -262,14 +529,14 @@ body {
   margin-bottom: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  border-left: 3px solid var(--theme-accent, #FFD700);
+  border-left: 3px solid var(--theme-accent, #FFE033);
   padding-left: 0.6rem;
 }
 
 .markdown-body p {
   margin-bottom: 0.85rem;
   line-height: 1.65;
-  color: rgba(255, 255, 255, 0.9);
+  color: #FFFFFF;
 }
 
 .markdown-body ul {
@@ -281,7 +548,7 @@ body {
 .markdown-body li {
   margin-bottom: 0.5rem;
   line-height: 1.55;
-  color: rgba(255, 255, 255, 0.92);
+  color: #FFFFFF;
 }
 
 .markdown-body strong {
@@ -291,7 +558,7 @@ body {
 
 .markdown-body hr {
   border: 0;
-  border-top: 1px solid rgba(255, 215, 0, 0.25);
+  border-top: 1px solid rgba(255, 255, 255, 0.25);
   margin: 1.5rem 0;
 }
 

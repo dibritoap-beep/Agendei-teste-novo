@@ -81,7 +81,7 @@ export const AgendaTab: React.FC<AgendaTabProps> = ({
                       <div className="grid grid-cols-1 gap-2.5">
                         <div className="flex items-center gap-3">
                           <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Status:</span>
-                          <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/5 text-white/50'}`}>
+                          <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/10 text-white/85'}`}>
                             {isReport ? 'DOCUMENTADO' : 'AGENDADO'}
                           </span>
                         </div>
