@@ -11,7 +11,7 @@ import Markdown from 'react-markdown';
 import { db } from './src/lib/firebase';
 import { collection, addDoc, updateDoc, deleteDoc, doc, setDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
 import { 
-  Globe, NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Target, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Flag, Palette, FileText
+  Globe, NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Target, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Flag, Palette, FileText, LifeBuoy, KeyRound, MessageCircle
 } from 'lucide-react';
 import { getHolidayForDate, syncHolidaysWithAppointments } from './src/utils/holidays';
 import { 
@@ -22,6 +22,13 @@ import {
 } from './src/utils/pushNotifications';
 import { ThemeId, getSavedTheme, applyTheme } from './src/utils/theme';
 import { ThemeSelector } from './src/components/ThemeSelector';
+import {
+  getOrCreateDeviceId,
+  getLicenseCache,
+  hasPendingPresentation,
+  presentAppToBase,
+  openSupportWhatsApp,
+} from './src/utils/rarbConnect';
 
 const LANGUAGES = [
   { id: 'pt', label: 'BR', flag: '🇧🇷', name: 'Português', locale: ptBR },
@@ -232,6 +239,111 @@ const App: React.FC = () => {
   const [isPushSubscribed, setIsPushSubscribed] = useState<boolean>(() => {
     return localStorage.getItem('agendei_push_subscribed') === 'true';
   });
+
+  // Painel RARB Coding — Identificação, Licença e Suporte
+  const [rarbDeviceId] = useState<string>(() => getOrCreateDeviceId());
+  const [rarbInstallationNumber, setRarbInstallationNumber] = useState<number | null>(() => {
+    return getLicenseCache()?.installation_number ?? null;
+  });
+  const [isActivationLocked, setIsActivationLocked] = useState<boolean>(() => {
+    return getLicenseCache()?.status === 'locked';
+  });
+  const [activationReason, setActivationReason] = useState<string | null>(() => {
+    return getLicenseCache()?.reason ?? null;
+  });
+  const [activationCodeInput, setActivationCodeInput] = useState('');
+  const [activationError, setActivationError] = useState<string | null>(null);
+  const [isSubmittingActivation, setIsSubmittingActivation] = useState(false);
+  const [isOpeningSupport, setIsOpeningSupport] = useState(false);
+  const [supportNotice, setSupportNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    const syncWithBase = async () => {
+      const result = await presentAppToBase('');
+      if (!active) return;
+
+      if (typeof result.installation_number === 'number') {
+        setRarbInstallationNumber(result.installation_number);
+      }
+
+      if (result.allowed) {
+        setIsActivationLocked(false);
+        setActivationReason(null);
+        setActivationError(null);
+      } else {
+        setIsActivationLocked(true);
+        setActivationReason(result.reason || 'activation_required');
+      }
+    };
+
+    syncWithBase();
+
+    const handleOnline = () => {
+      if (hasPendingPresentation()) {
+        syncWithBase();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
+
+  const handleSubmitActivationCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = activationCodeInput.trim();
+    if (!code) {
+      setActivationError('Digite o código de ativação para continuar.');
+      return;
+    }
+
+    setIsSubmittingActivation(true);
+    setActivationError(null);
+
+    const result = await presentAppToBase(code);
+    setIsSubmittingActivation(false);
+
+    if (typeof result.installation_number === 'number') {
+      setRarbInstallationNumber(result.installation_number);
+    }
+
+    if (result.allowed && !result.offline) {
+      setIsActivationLocked(false);
+      setActivationReason(null);
+      setActivationCodeInput('');
+      return;
+    }
+
+    if (result.offline) {
+      setActivationError('Sem conexão com a internet para validar o código agora. Tente novamente quando estiver conectado.');
+      return;
+    }
+
+    if (result.reason === 'blocked') {
+      setActivationReason('blocked');
+      setActivationError('Esta instalação está bloqueada no momento. Fale com o suporte para liberar o acesso.');
+    } else {
+      setActivationError(result.message || 'Código inválido ou já utilizado. Confira o código ou fale com o suporte.');
+    }
+  };
+
+  const handleOpenSupport = async () => {
+    if (isOpeningSupport) return;
+    setIsOpeningSupport(true);
+    setSupportNotice(null);
+
+    const res = await openSupportWhatsApp();
+    setIsOpeningSupport(false);
+
+    if (!res.opened && res.error) {
+      setSupportNotice(res.error);
+      setTimeout(() => setSupportNotice(null), 5000);
+    }
+  };
 
   // Handle incoming call triggered from notification click (?call=true)
   useEffect(() => {
@@ -1349,6 +1461,85 @@ _Enviado via AGENDEI_`.trim();
 
   return (
     <>
+      {isActivationLocked && (
+        <div className="fixed inset-0 z-[5000] bg-[#0A1931] flex items-center justify-center p-5">
+          <div className="w-full max-w-sm bg-[#112240] border-2 border-[#FDD835]/50 rounded-[2rem] p-7 shadow-2xl text-center space-y-5">
+            <div className="w-16 h-16 bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full flex items-center justify-center mx-auto text-[#FDD835]">
+              <KeyRound size={28} />
+            </div>
+
+            <div>
+              <h2 className="text-xl font-black text-white uppercase tracking-tight">
+                {activationReason === 'blocked' ? 'Acesso Bloqueado' : 'Ativação do Agendei'}
+              </h2>
+              <p className="text-xs text-white/80 mt-2 leading-relaxed">
+                {activationReason === 'blocked'
+                  ? 'Este aparelho está bloqueado pela administração. Informe um código de ativação válido ou fale com o suporte.'
+                  : 'Este aplicativo requer um código de ativação para liberar o acesso neste aparelho.'}
+              </p>
+              <p className="text-[11px] font-bold text-[#FDD835] mt-2">
+                Seus compromissos e registros continuam salvos com segurança.
+              </p>
+            </div>
+
+            <div className="bg-[#0A1931] border border-[#233559] rounded-xl px-3 py-2 text-[11px] font-bold text-white/85 uppercase tracking-wider">
+              {rarbInstallationNumber
+                ? `Instalação #${rarbInstallationNumber}`
+                : `ID: ${rarbDeviceId.slice(0, 18)}`}
+            </div>
+
+            <form onSubmit={handleSubmitActivationCode} className="space-y-3 text-left">
+              <label className="block text-[10px] font-black text-white uppercase tracking-widest ml-1">
+                Código de Ativação
+              </label>
+              <input
+                type="text"
+                value={activationCodeInput}
+                onChange={(e) => setActivationCodeInput(e.target.value.toUpperCase())}
+                placeholder="EX: RARB-A1B2-C3D4"
+                className="w-full bg-[#1A2B4C] border-2 border-[#233559] focus:border-[#FDD835] rounded-xl px-4 py-3 text-sm font-black text-white uppercase tracking-wider outline-none"
+              />
+              {activationError && (
+                <p className="text-[11px] font-bold text-[#EF5350] leading-snug">
+                  {activationError}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={isSubmittingActivation}
+                className="w-full py-3.5 bg-[#FDD835] text-black font-black uppercase text-xs tracking-widest rounded-xl shadow-lg hover:brightness-110 active:scale-95 transition-all disabled:opacity-60"
+              >
+                {isSubmittingActivation ? 'Verificando...' : 'Ativar Aplicativo'}
+              </button>
+            </form>
+
+            <button
+              type="button"
+              onClick={handleOpenSupport}
+              disabled={isOpeningSupport}
+              className="w-full py-3 bg-[#1A2B4C] border border-[#233559] hover:border-[#FDD835] text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all"
+            >
+              <MessageCircle size={15} className="text-[#FDD835]" />
+              <span>{isOpeningSupport ? 'Abrindo WhatsApp...' : 'Falar com Suporte'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {supportNotice && (
+        <div className="fixed bottom-24 left-4 right-4 z-[4500] max-w-md mx-auto bg-[#112240] border-2 border-[#FDD835] rounded-2xl px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+          <p className="text-xs font-bold text-white leading-snug">{supportNotice}</p>
+          <button
+            type="button"
+            onClick={() => setSupportNotice(null)}
+            className="text-white hover:text-[#FDD835] p-1 flex-shrink-0"
+            aria-label="Fechar aviso"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
       {showInstallBanner && (
         <div className="fixed top-0 left-0 right-0 z-[2000] p-4 animate-in slide-in-from-top-full duration-500">
           <div className="bg-[#112240] border-2 border-[#FDD835] rounded-2xl shadow-2xl p-4 flex items-center gap-4 relative max-w-2xl mx-auto">
@@ -1475,6 +1666,17 @@ _Enviado via AGENDEI_`.trim();
         )}
 
         <div className="absolute top-4 right-0 sm:right-2 flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={handleOpenSupport}
+            disabled={isOpeningSupport}
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 glass-panel rounded-full text-[9px] sm:text-[10px] font-black text-white uppercase tracking-widest hover:border-[#FDD835] hover:text-[#FDD835] transition-all group shadow-sm disabled:opacity-60"
+            title="Suporte via WhatsApp"
+            aria-label="Suporte via WhatsApp"
+          >
+            <LifeBuoy size={13} className="text-[#FDD835]" />
+            <span className="hidden sm:inline">{isOpeningSupport ? 'Abrindo...' : 'Suporte'}</span>
+          </button>
           <button 
             onClick={() => setIsThemeModalOpen(true)}
             className="flex items-center gap-1.5 px-3 py-2 glass-panel rounded-full text-[9px] sm:text-[10px] font-black text-white uppercase tracking-widest hover:border-[#FDD835] hover:text-[#FDD835] transition-all group shadow-sm"
@@ -1961,6 +2163,29 @@ _Enviado via AGENDEI_`.trim();
                 </div>
              </div>
              
+             <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
+                <h3 className="text-[11px] font-black text-[#FDD835] uppercase mb-4 tracking-widest">Suporte</h3>
+                <div className="flex justify-between items-center gap-3 bg-[#112240] p-4 rounded-xl">
+                  <div>
+                    <p className="text-sm font-bold text-white uppercase">Atendimento WhatsApp</p>
+                    <p className="text-[10px] text-white/50 uppercase">
+                      {rarbInstallationNumber
+                        ? `Agendei • Instalação #${rarbInstallationNumber}`
+                        : `Agendei • ID ${rarbDeviceId.slice(0, 14)}`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleOpenSupport}
+                    disabled={isOpeningSupport}
+                    className="px-4 py-2 bg-[#1A2B4C] border border-[#FDD835]/40 text-[#FDD835] hover:bg-[#FDD835] hover:text-black text-[10px] font-black uppercase rounded-lg transition-all shadow-md flex items-center gap-1.5 flex-shrink-0 disabled:opacity-60"
+                  >
+                    <MessageCircle size={13} />
+                    <span>{isOpeningSupport ? 'Abrindo...' : 'Suporte'}</span>
+                  </button>
+                </div>
+             </div>
+
              <div className="glass-panel p-5 rounded-2xl border-2 border-red-500/20">
                 <h3 className="text-[11px] font-black text-red-500 uppercase mb-4 tracking-widest">Zona de Perigo</h3>
                 <button onClick={() => setDeleteConfirmation({ type: 'all_data', id: 'global' })} className="w-full py-4 bg-red-500/10 text-red-500 border border-red-500/30 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-red-500 hover:text-white transition-all">Apagar Todos os Dados</button>
