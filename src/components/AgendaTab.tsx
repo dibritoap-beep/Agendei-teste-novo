@@ -2,6 +2,7 @@ import React from 'react';
 import { Calendar as CalendarIcon, Monitor, RefreshCw, Download, Share2 } from 'lucide-react';
 import { format } from 'date-fns';
 import { Appointment, MeetingReport } from '../types';
+import { getAppointmentStatusInfo } from '../utils/appointmentStatus';
 
 interface AgendaTabProps {
   agendaListRef: React.RefObject<HTMLDivElement | null>;
@@ -68,6 +69,7 @@ export const AgendaTab: React.FC<AgendaTabProps> = ({
             <div className="flex flex-col">
               {selectedDayAppointments.map((app, index, arr) => {
                 const isReport = app.hasReport;
+                const statusInfo = getAppointmentStatusInfo(app);
                 return (
                   <div key={app.id}
                     onClick={() => isReport ? setSelectedReport(reports.find(r => r.appointmentId === app.id) || null) : setActiveAppointmentId(app.id)}
@@ -81,8 +83,14 @@ export const AgendaTab: React.FC<AgendaTabProps> = ({
                       <div className="grid grid-cols-1 gap-2.5">
                         <div className="flex items-center gap-3">
                           <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Status:</span>
-                          <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/10 text-white/85'}`}>
-                            {isReport ? 'DOCUMENTADO' : 'AGENDADO'}
+                          <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${
+                            statusInfo.isReport
+                              ? 'bg-[#FDD835]/20 text-[#FDD835]'
+                              : statusInfo.isPast
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                : 'bg-white/10 text-white/85'
+                          }`}>
+                            {statusInfo.label}
                           </span>
                         </div>
                         <div className="flex items-center gap-3">

@@ -1,6 +1,11 @@
+import { Appointment } from '../types';
+
 /**
  * Utilitários para Web Push Notifications e Alarmes em Segundo Plano no AGENDEI
  */
+
+const DEFAULT_VAPID_PUBLIC =
+  'BIUatPKLDp5ebV9MQvxz1Ik4imaKcU6me0cRGO1EuzKGHtLa2ZZ-4PuKwCaKUAtosZTow8H7SMPWDhofsFDLJwE';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -17,14 +22,120 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function parseAppointmentTimestamp(dateStr: string, timeStr: string): number {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec((dateStr || '').trim());
+  const timeMatch = /^(\d{1,2}):(\d{1,2})/.exec((timeStr || '09:00').trim());
+  if (!dateMatch) return NaN;
+
+  const year = parseInt(dateMatch[1], 10);
+  const month = parseInt(dateMatch[2], 10) - 1;
+  const day = parseInt(dateMatch[3], 10);
+  const hour = timeMatch ? Math.min(23, Math.max(0, parseInt(timeMatch[1], 10))) : 9;
+  const minute = timeMatch ? Math.min(59, Math.max(0, parseInt(timeMatch[2], 10))) : 0;
+
+  return new Date(year, month, day, hour, minute, 0, 0).getTime();
+}
+
+export function formatNormalizedTime(timeStr: string): string {
+  const timeMatch = /^(\d{1,2}):(\d{1,2})/.exec((timeStr || '09:00').trim());
+  if (!timeMatch) return '09:00';
+  const h = String(Math.min(23, Math.max(0, parseInt(timeMatch[1], 10)))).padStart(2, '0');
+  const m = String(Math.min(59, Math.max(0, parseInt(timeMatch[2], 10)))).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+async function waitForActivatedRegistration(): Promise<ServiceWorkerRegistration> {
+  if (!('serviceWorker' in navigator)) {
+    throw new Error('Navegador não suporta Service Worker');
+  }
+
+  const readyWithTimeout = (timeoutMs: number) =>
+    Promise.race<ServiceWorkerRegistration | null>([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+
+  let registration = await readyWithTimeout(2500);
+  if (!registration || !registration.active) {
+    // Fallback direto para /sw.js caso o SW dev ainda não tenha ativado
+    registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    if (!registration.active) {
+      await new Promise<void>((resolve) => {
+        const sw = registration!.installing || registration!.waiting;
+        if (!sw) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 4000);
+        sw.addEventListener('statechange', () => {
+          if (sw.state === 'activated') {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+    }
+  }
+
+  if (!registration) {
+    throw new Error('Não foi possível ativar o Service Worker para notificações');
+  }
+  return registration;
+}
+
+async function fetchVapidPublicKey(): Promise<string> {
+  try {
+    const keyRes = await fetch('/api/push-vapid-public-key');
+    if (keyRes.ok) {
+      const data = await keyRes.json();
+      if (data && typeof data.publicKey === 'string' && data.publicKey.trim()) {
+        return data.publicKey.trim();
+      }
+    }
+  } catch (e) {
+    console.warn('Usando chave VAPID embutida padrão:', e);
+  }
+  return DEFAULT_VAPID_PUBLIC;
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission> {
   if (!('Notification' in window)) {
     return 'denied';
   }
+  if (Notification.permission === 'granted') {
+    return 'granted';
+  }
   return await Notification.requestPermission();
 }
 
-export async function registerPushNotifications(): Promise<{ success: boolean; message?: string }> {
+export async function getActivePushSubscription(): Promise<PushSubscription | null> {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted' ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window)
+    ) {
+      return null;
+    }
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return null;
+    return await reg.pushManager.getSubscription();
+  } catch {
+    return null;
+  }
+}
+
+export async function registerPushNotifications(deviceId?: string): Promise<{ success: boolean; message?: string }> {
   try {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
       return { success: false, message: 'Navegador não suporta Web Push' };
@@ -35,40 +146,37 @@ export async function registerPushNotifications(): Promise<{ success: boolean; m
       return { success: false, message: 'Permissão de notificação não concedida' };
     }
 
-    const registration = await navigator.serviceWorker.ready;
+    const registration = await waitForActivatedRegistration();
+    const publicKey = await fetchVapidPublicKey();
+    const expectedKeyBytes = urlBase64ToUint8Array(publicKey);
 
-    const DEFAULT_VAPID_PUBLIC = 'BIUatPKLDp5ebV9MQvxz1Ik4imaKcU6me0cRGO1EuzKGHtLa2ZZ-4PuKwCaKUAtosZTow8H7SMPWDhofsFDLJwE';
-    let publicKey = DEFAULT_VAPID_PUBLIC;
+    let subscription = await registration.pushManager.getSubscription();
 
-    // Tenta obter do servidor com fallback garantido
-    try {
-      const keyRes = await fetch('/api/push-vapid-public-key');
-      if (keyRes.ok) {
-        const data = await keyRes.json();
-        if (data && data.publicKey) {
-          publicKey = data.publicKey;
+    // Se já existe inscrição mas com chave VAPID antiga/diferente, recria
+    if (subscription && subscription.options?.applicationServerKey) {
+      const currentKeyBytes = new Uint8Array(subscription.options.applicationServerKey);
+      if (!uint8ArraysEqual(currentKeyBytes, expectedKeyBytes)) {
+        try {
+          await subscription.unsubscribe();
+        } catch {
+          // ignore unsubscribe failure
         }
+        subscription = null;
       }
-    } catch (e) {
-      console.warn('Usando chave VAPID embutida padrão:', e);
     }
 
-    // Verifica assinatura existente ou cria nova
-    let subscription = await registration.pushManager.getSubscription();
     if (!subscription) {
-      const convertedKey = urlBase64ToUint8Array(publicKey);
       subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: convertedKey
+        applicationServerKey: expectedKeyBytes,
       });
     }
 
-    // Registra a assinatura no backend (com tolerância para serverless)
     try {
       await fetch('/api/push-subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription })
+        body: JSON.stringify({ subscription, deviceId }),
       });
     } catch (errSub) {
       console.warn('Registro no backend postergado:', errSub);
@@ -82,20 +190,121 @@ export async function registerPushNotifications(): Promise<{ success: boolean; m
   }
 }
 
+export interface ScheduledPushSyncItem {
+  id: string;
+  targetTimestamp: number;
+  title: string;
+  body: string;
+  callAlert: boolean;
+  appointmentId: string;
+  kind: 'at_time' | 'reminder';
+  tag: string;
+}
+
+export function buildAppointmentPushItems(
+  appointments: Appointment[],
+  deviceId: string
+): ScheduledPushSyncItem[] {
+  const now = Date.now();
+  const items: ScheduledPushSyncItem[] = [];
+
+  for (const app of appointments) {
+    if (!app || app.id.startsWith('feriado_') || app.category === 'Feriado') {
+      continue;
+    }
+    const appTimestamp = parseAppointmentTimestamp(app.date, app.time);
+    if (!Number.isFinite(appTimestamp)) continue;
+
+    const normalizedTime = formatNormalizedTime(app.time);
+    const titlePrefix = app.callAlert ? '📞 CHAMADA: ' : 'AGENDEI - ';
+    const locationPart = app.location ? ` • Local: ${app.location}` : '';
+    const descPart = app.description ? ` • ${app.description}` : '';
+
+    // 1. Notificação obrigatória NO HORÁRIO PROGRAMADO do compromisso
+    if (appTimestamp > now - 30_000) {
+      items.push({
+        id: `${deviceId}::${app.id}::at_time::${app.date}_${normalizedTime}`,
+        targetTimestamp: appTimestamp,
+        title: `${titlePrefix}${app.title}`,
+        body: `Compromisso agora às ${normalizedTime}${locationPart}${descPart}`,
+        callAlert: !!app.callAlert,
+        appointmentId: app.id,
+        kind: 'at_time',
+        tag: `agendei-${app.id}-at_time-${app.date}_${normalizedTime}`,
+      });
+    }
+
+    // 2. Lembretes antecipados configurados (24h, 2h, 1h antes)
+    const reminders = Array.isArray(app.reminders) ? app.reminders : [];
+    for (const reminderMinutes of reminders) {
+      if (![1440, 120, 60].includes(reminderMinutes)) continue;
+      const targetTimestamp = appTimestamp - reminderMinutes * 60000;
+      if (targetTimestamp <= now - 30_000) continue;
+
+      const timeStr =
+        reminderMinutes === 1440
+          ? '24 horas'
+          : reminderMinutes === 120
+            ? '2 horas'
+            : '1 hora';
+
+      items.push({
+        id: `${deviceId}::${app.id}::rem_${reminderMinutes}::${app.date}_${normalizedTime}`,
+        targetTimestamp,
+        title: `${titlePrefix}${app.title}`,
+        body: `Lembrete: começa em ${timeStr} (${normalizedTime})${locationPart}`,
+        callAlert: !!app.callAlert,
+        appointmentId: app.id,
+        kind: 'reminder',
+        tag: `agendei-${app.id}-rem_${reminderMinutes}-${app.date}_${normalizedTime}`,
+      });
+    }
+  }
+
+  return items;
+}
+
+export async function syncPushSchedule(
+  appointments: Appointment[],
+  deviceId: string
+): Promise<boolean> {
+  try {
+    if (!deviceId) return false;
+    const subscription = await getActivePushSubscription();
+    const items = buildAppointmentPushItems(appointments, deviceId);
+
+    const res = await fetch('/api/push-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId,
+        subscription: subscription ? subscription.toJSON() : undefined,
+        items,
+      }),
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn('Erro ao sincronizar agenda push no servidor:', e);
+    return false;
+  }
+}
+
 export async function scheduleServerPushReminder(params: {
   id: string;
+  deviceId?: string;
   targetTimestamp: number;
   title: string;
   body: string;
   callAlert?: boolean;
   appointmentId?: string;
+  kind?: 'at_time' | 'reminder';
+  tag?: string;
 }): Promise<boolean> {
   try {
-    // Registra no servidor para envio Push remoto garantido no momento exato do alarme
     const res = await fetch('/api/push-schedule', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
+      body: JSON.stringify(params),
     });
     return res.ok;
   } catch (e) {
@@ -104,26 +313,35 @@ export async function scheduleServerPushReminder(params: {
   }
 }
 
-export async function sendTestPushNotification(delaySeconds = 5, callAlert = false): Promise<{ success: boolean; message: string }> {
+export async function sendTestPushNotification(
+  delaySeconds = 5,
+  callAlert = false,
+  deviceId?: string
+): Promise<{ success: boolean; message: string }> {
   try {
-    // Garante que está registrado primeiro
-    await registerPushNotifications();
+    const reg = await registerPushNotifications(deviceId);
+    if (!reg.success) {
+      return {
+        success: false,
+        message: reg.message || 'Ative a permissão de notificações para testar.',
+      };
+    }
 
     const res = await fetch('/api/push-test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ delaySeconds, callAlert })
+      body: JSON.stringify({ delaySeconds, callAlert, deviceId }),
     });
 
     const data = await res.json();
     return {
       success: !!data.success,
-      message: data.message || (callAlert ? 'Teste de chamada enviado!' : 'Notificação de teste enviada!')
+      message: data.message || (callAlert ? 'Teste de chamada enviado!' : 'Notificação de teste enviada!'),
     };
   } catch (err: any) {
     return {
       success: false,
-      message: err.message || 'Erro ao enviar teste'
+      message: err.message || 'Erro ao enviar teste',
     };
   }
 }

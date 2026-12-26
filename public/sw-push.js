@@ -16,14 +16,21 @@ self.addEventListener('push', (event) => {
   }
 
   const isCall = !!data.callAlert || data.type === 'CALL';
+  const uniqueTag =
+    data.tag ||
+    (data.appointmentId
+      ? `agendei-${data.appointmentId}-${data.kind || 'due'}`
+      : `agendei-${isCall ? 'call' : 'reminder'}-${Date.now()}`);
 
   const notificationOptions = {
     body: data.body,
     icon: '/icon-192.png',
     badge: '/icon-192.png',
-    tag: data.tag || (isCall ? 'agendei-call-alert' : 'agendei-reminder'),
+    tag: uniqueTag,
+    renotify: true,
     vibrate: isCall ? [600, 200, 600, 200, 600, 200, 1000] : [300, 150, 300],
     requireInteraction: true,
+    timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
     data: {
       url: data.url || (isCall ? `/?call=true&title=${encodeURIComponent(data.title)}` : '/'),
       callAlert: isCall,
@@ -52,13 +59,15 @@ self.addEventListener('notificationclick', (event) => {
   }
 
   event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       for (const client of clientList) {
-        if ('focus' in client) {
-          if (client.url && client.url.includes(self.location.origin)) {
-            client.navigate(targetUrl);
-            return client.focus();
-          }
+        if ('focus' in client && client.url && client.url.includes(self.location.origin)) {
+          try {
+            if ('navigate' in client) {
+              await client.navigate(targetUrl);
+            }
+          } catch (_) {}
+          return client.focus();
         }
       }
       if (clients.openWindow) {

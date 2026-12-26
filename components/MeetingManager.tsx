@@ -25,101 +25,169 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   
   const intervalRef = useRef<any>(null);
   const recognitionRef = useRef<any>(null);
+  const restartTimerRef = useRef<any>(null);
+  const finalizeTimerRef = useRef<any>(null);
   const transcriptRef = useRef('');
-  const accumulatedFinalRef = useRef('');
+  const committedTranscriptRef = useRef('');
+  const sessionTranscriptRef = useRef('');
   const isStoppingRef = useRef(false);
   const isPausedRef = useRef(false);
+  const isRecordingActiveRef = useRef(false);
+  const isProcessingRef = useRef(false);
   const timerRef = useRef(0);
 
   const t = TRANSLATIONS[selectedLanguage.id] || TRANSLATIONS.pt;
 
+  const clearTimers = () => {
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    if (finalizeTimerRef.current) {
+      clearTimeout(finalizeTimerRef.current);
+      finalizeTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      if (recognitionRef.current) recognitionRef.current.stop();
+      isRecordingActiveRef.current = false;
+      isStoppingRef.current = true;
+      clearTimers();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort?.();
+          recognitionRef.current.stop?.();
+        } catch {
+          // ignore cleanup errors
+        }
+        recognitionRef.current = null;
+      }
     };
   }, []);
 
+  const createAndStartRecognition = () => {
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition || isStoppingRef.current || isPausedRef.current || !isRecordingActiveRef.current) {
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = selectedLanguage.locale?.code || 'pt-BR';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event: any) => {
+      if (isPausedRef.current) return;
+
+      let sessionFinal = '';
+      let sessionInterim = '';
+
+      for (let i = 0; i < event.results.length; ++i) {
+        const piece = (event.results[i][0]?.transcript || '').trim();
+        if (!piece) continue;
+        if (event.results[i].isFinal) {
+          sessionFinal = sessionFinal ? `${sessionFinal} ${piece}` : piece;
+        } else {
+          sessionInterim = sessionInterim ? `${sessionInterim} ${piece}` : piece;
+        }
+      }
+
+      const sessionCombined = [sessionFinal, sessionInterim].filter(Boolean).join(' ').trim();
+      sessionTranscriptRef.current = sessionCombined;
+
+      const fullText = [committedTranscriptRef.current, sessionCombined]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      transcriptRef.current = fullText;
+      setTranscriptBuffer(fullText);
+    };
+
+    recognition.onerror = (event: any) => {
+      const err = event?.error;
+      if (err === 'no-speech' || err === 'aborted') {
+        return;
+      }
+      console.error("Erro Recognition:", err);
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        setMicError("Acesso ao microfone foi recusado ou bloqueado pelo navegador. Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!");
+      } else {
+        setMicError(`Erro no microfone (${err}). Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!`);
+      }
+    };
+
+    recognition.onend = () => {
+      if (sessionTranscriptRef.current) {
+        committedTranscriptRef.current = [committedTranscriptRef.current, sessionTranscriptRef.current]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        sessionTranscriptRef.current = '';
+        transcriptRef.current = committedTranscriptRef.current;
+        setTranscriptBuffer(committedTranscriptRef.current);
+      }
+
+      if (isStoppingRef.current) {
+        if (finalizeTimerRef.current) {
+          clearTimeout(finalizeTimerRef.current);
+          finalizeTimerRef.current = null;
+        }
+        submitCapturedMeeting();
+        return;
+      }
+
+      if (isPausedRef.current || !isRecordingActiveRef.current) {
+        return;
+      }
+
+      restartTimerRef.current = setTimeout(() => {
+        if (!isStoppingRef.current && !isPausedRef.current && isRecordingActiveRef.current) {
+          createAndStartRecognition();
+        }
+      }, 120);
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch (e) {
+      console.error("Erro ao iniciar SpeechRecognition:", e);
+    }
+  };
+
   const startRecording = async () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    
+
     if (!SpeechRecognition) {
-      alert("Seu navegador não suporta reconhecimento de voz.");
+      setMicError("Seu navegador não suporta reconhecimento de voz. Digite ou cole os pontos abaixo.");
       return;
     }
 
     try {
+      clearTimers();
       isStoppingRef.current = false;
+      isPausedRef.current = false;
+      isProcessingRef.current = false;
+      isRecordingActiveRef.current = true;
+      setIsPaused(false);
       setStatus(VoiceState.RECORDING);
-      setTranscriptBuffer('');
-      transcriptRef.current = '';
-      accumulatedFinalRef.current = '';
+      const existingNotes = transcriptBuffer.trim();
+      committedTranscriptRef.current = existingNotes;
+      sessionTranscriptRef.current = '';
+      transcriptRef.current = existingNotes;
       setTimer(0);
       timerRef.current = 0;
       setMicError(null);
-      
-      const recognition = new SpeechRecognition();
-      recognition.lang = selectedLanguage.locale?.code || 'pt-BR';
-      recognition.continuous = false;
-      recognition.interimResults = true;
 
-      recognition.onresult = (event: any) => {
-        if (isPausedRef.current) return;
-        
-        let finalPiece = '';
-        let interimPiece = '';
-        
-        for (let i = 0; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            finalPiece += event.results[i][0].transcript + ' ';
-          } else {
-            interimPiece += event.results[i][0].transcript;
-          }
-        }
-        
-        if (finalPiece) {
-          accumulatedFinalRef.current = (accumulatedFinalRef.current + ' ' + finalPiece).trim();
-        }
-        const fullText = (accumulatedFinalRef.current + ' ' + interimPiece).trim();
-        transcriptRef.current = fullText;
-        setTranscriptBuffer(fullText);
-      };
-
-      recognition.onerror = (event: any) => {
-        console.error("Erro Recognition:", event.error);
-        if (event.error !== 'no-speech') {
-          if (event.error === 'not-allowed') {
-            setMicError("Acesso ao microfone foi recusado ou bloqueado pelo navegador. Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!");
-          } else {
-            setMicError(`Erro no microfone (${event.error}). Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!`);
-          }
-        }
-      };
-
-      recognition.onend = () => {
-        if (!isStoppingRef.current && !isPausedRef.current) {
-          setTimeout(() => {
-            if (!isStoppingRef.current && !isPausedRef.current) {
-              try {
-                const rec = new SpeechRecognition();
-                rec.lang = selectedLanguage.locale?.code || 'pt-BR';
-                rec.continuous = false;
-                rec.interimResults = true;
-                rec.onresult = recognition.onresult;
-                rec.onerror = recognition.onerror;
-                rec.onend = recognition.onend;
-                recognitionRef.current = rec;
-                rec.start();
-              } catch (e) {
-                console.error("Erro ao reiniciar SpeechRecognition no timeout:", e);
-              }
-            }
-          }, 300);
-        }
-      };
-
-      recognitionRef.current = recognition;
-      recognition.start();
+      createAndStartRecognition();
 
       intervalRef.current = setInterval(() => {
         if (isPausedRef.current) return;
@@ -132,6 +200,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       if (onRecordingStateChange) onRecordingStateChange(true);
     } catch (err) {
       console.error("Erro ao iniciar gravação:", err);
+      isRecordingActiveRef.current = false;
       setMicError("Não foi possível inicializar o microfone. Use a caixa abaixo para digitar!");
     }
   };
@@ -140,33 +209,50 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     const newPausedState = !isPaused;
     setIsPaused(newPausedState);
     isPausedRef.current = newPausedState;
-    
+
     if (newPausedState) {
-      if (recognitionRef.current) recognitionRef.current.stop();
+      if (restartTimerRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore stop error
+        }
+      }
     } else {
-      if (recognitionRef.current) recognitionRef.current.start();
+      createAndStartRecognition();
     }
   };
 
-  const stopRecordingAndProcess = async () => {
-    if (isStoppingRef.current) return;
-    isStoppingRef.current = true;
-    
-    if (onRecordingStateChange) onRecordingStateChange(false);
-    const finalTranscript = (transcriptRef.current || transcriptBuffer).trim();
-    
-    if (recognitionRef.current) recognitionRef.current.stop();
-    if (intervalRef.current) clearInterval(intervalRef.current);
+  const submitCapturedMeeting = async () => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
+    isRecordingActiveRef.current = false;
+    clearTimers();
+    recognitionRef.current = null;
 
-    if (!finalTranscript) { 
-      alert("Nenhum texto ou áudio capturado. Digite os pontos da reunião no campo de texto ou grave com o microfone.");
-      setStatus(VoiceState.IDLE); 
-      isStoppingRef.current = false; 
-      return; 
+    if (onRecordingStateChange) onRecordingStateChange(false);
+
+    const finalTranscript = (
+      transcriptRef.current ||
+      [committedTranscriptRef.current, sessionTranscriptRef.current].filter(Boolean).join(' ') ||
+      transcriptBuffer
+    ).trim();
+
+    if (!finalTranscript) {
+      setMicError("Nenhum texto ou áudio capturado. Digite os pontos da reunião no campo de texto ou grave com o microfone.");
+      setStatus(VoiceState.IDLE);
+      isStoppingRef.current = false;
+      isProcessingRef.current = false;
+      return;
     }
-    
+
     setStatus(VoiceState.PROCESSING);
-    
+    setMicError(null);
+
     try {
       const response = await fetch('/api/analyze-meeting', {
         method: 'POST',
@@ -183,7 +269,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       });
 
       if (!response.ok) {
-        let errMsg = "Erro ao processar reunião no servidor.";
+        let errMsg = "Não foi possível gerar o resumo executivo da ata.";
         try {
           const errData = await response.json();
           if (errData && errData.error) {
@@ -194,59 +280,56 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       }
 
       const result = await response.json();
-      const reportText = result.markdownReport || result.report || `# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO\n## ${activeAppointment?.title?.toUpperCase() || 'REUNIÃO'}\n\n${finalTranscript}`;
-      
+      const reportText = (result.markdownReport || result.report || '').trim();
+      if (!reportText) {
+        throw new Error("A IA não retornou o resumo executivo da ata. Tente novamente.");
+      }
+
       onReportGenerated({
         id: Math.random().toString(36).substr(2, 9),
         appointmentId: activeAppointment?.id || '',
         timestamp: new Date().toISOString(),
         markdownReport: reportText,
-        fullTranscript: result.fullTranscript || finalTranscript
       });
       setStatus(VoiceState.IDLE);
-    } catch (error: any) { 
+    } catch (error: any) {
       console.error("Erro no processamento IA:", error);
-      // Fallback local report on any unexpected client/network error matching the exact official structure
-      const now = new Date();
-      const dateFormatted = activeAppointment?.date 
-        ? activeAppointment.date.split('-').reverse().join('/') 
-        : now.toLocaleDateString('pt-BR');
-      const timeFormatted = activeAppointment?.time || now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-      const locationFormatted = activeAppointment?.location || 'Sede / Reunião Executiva';
-      const fullDateExtenso = now.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
-      const formattedPoints = finalTranscript 
-        ? finalTranscript.split('\n').filter(l => l.trim()).map(line => `* ${line.replace(/^[-*•>]\s*/, '')}`).join('\n') 
-        : '* Alinhamento dos pontos centrais da reunião.';
-
-      onReportGenerated({
-        id: Math.random().toString(36).substr(2, 9),
-        appointmentId: activeAppointment?.id || '',
-        timestamp: new Date().toISOString(),
-        markdownReport: `# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
-## ${activeAppointment?.title?.toUpperCase() || 'REUNIÃO EXECUTIVA'}
-
-* **DATA E HORÁRIO:** ${dateFormatted} às ${timeFormatted}
-* **PRESENTES:** Participantes registrados da reunião
-
----
-
-### 1. RESUMO EXECUTIVO
-Durante a reunião, os participantes deliberaram sobre os temas centrais e definiram os direcionamentos estratégicos do compromisso.
-
-### 2. ENCAMINHAMENTOS E DELIBERAÇÕES
-${formattedPoints}
-* **Acompanhamento:** Registro arquivado com sucesso no histórico executivo do AGENDEI.
-
----
-
-**LOCAL E DATA:**  
-${locationFormatted}, ${fullDateExtenso}.`,
-        fullTranscript: finalTranscript
-      });
+      setMicError(error?.message || "Erro ao gerar o resumo executivo da ata. Seus comentários foram mantidos abaixo para tentar novamente.");
       setStatus(VoiceState.IDLE);
     } finally {
       isStoppingRef.current = false;
+      isProcessingRef.current = false;
     }
+  };
+
+  const stopRecordingAndProcess = async () => {
+    if (isStoppingRef.current || isProcessingRef.current) return;
+    isStoppingRef.current = true;
+    isRecordingActiveRef.current = false;
+
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+
+    const activeRec = recognitionRef.current;
+    if (activeRec && status !== VoiceState.IDLE) {
+      try {
+        activeRec.stop();
+        finalizeTimerRef.current = setTimeout(() => {
+          submitCapturedMeeting();
+        }, 250);
+        return;
+      } catch {
+        // fall through to direct submit
+      }
+    }
+
+    submitCapturedMeeting();
   };
 
   const formatTime = (s: number) => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
@@ -282,13 +365,22 @@ ${locationFormatted}, ${fullDateExtenso}.`,
               <textarea
                 value={transcriptBuffer}
                 onChange={(e) => {
-                  setTranscriptBuffer(e.target.value);
-                  transcriptRef.current = e.target.value;
+                  const val = e.target.value;
+                  setTranscriptBuffer(val);
+                  transcriptRef.current = val;
+                  committedTranscriptRef.current = val;
+                  sessionTranscriptRef.current = '';
                 }}
                 placeholder="Digite os principais pontos da reunião aqui, ou clique no microfone para gravar..."
                 className="w-full h-32 sm:h-40 bg-black/5 text-[#0A1931] font-bold p-4 rounded-2xl border-2 border-black/10 focus:border-[#B8860B]/50 focus:ring-0 focus:outline-none text-[14px] sm:text-[16px] custom-scrollbar placeholder:text-[#0A1931]/40"
               />
             </div>
+
+            {micError && (
+              <div className="mb-4 w-full p-3.5 bg-orange-500/10 border border-orange-500/20 text-orange-700 rounded-xl text-xs font-semibold leading-relaxed text-center">
+                {micError}
+              </div>
+            )}
             
             <div className="flex flex-wrap items-center justify-center gap-4 mb-6">
               <button 
@@ -353,10 +445,20 @@ ${locationFormatted}, ${fullDateExtenso}.`,
               <button 
                 onClick={() => {
                   if (confirm("Deseja realmente descartar esta gravação e reiniciar o cronômetro?")) {
+                    isRecordingActiveRef.current = false;
+                    isStoppingRef.current = false;
+                    isPausedRef.current = false;
+                    clearTimers();
+                    committedTranscriptRef.current = '';
+                    sessionTranscriptRef.current = '';
+                    transcriptRef.current = '';
+                    setTranscriptBuffer('');
                     setStatus(VoiceState.IDLE);
                     if (onRecordingStateChange) onRecordingStateChange(false);
-                    if (recognitionRef.current) recognitionRef.current.stop();
-                    if (intervalRef.current) clearInterval(intervalRef.current);
+                    if (recognitionRef.current) {
+                      try { recognitionRef.current.abort?.(); recognitionRef.current.stop?.(); } catch {}
+                      recognitionRef.current = null;
+                    }
                   }
                 }} 
                 className="flex flex-col items-center group"
@@ -403,8 +505,11 @@ ${locationFormatted}, ${fullDateExtenso}.`,
                  <textarea
                    value={transcriptBuffer}
                    onChange={(e) => {
-                     setTranscriptBuffer(e.target.value);
-                     transcriptRef.current = e.target.value;
+                     const val = e.target.value;
+                     setTranscriptBuffer(val);
+                     transcriptRef.current = val;
+                     committedTranscriptRef.current = val;
+                     sessionTranscriptRef.current = '';
                    }}
                    placeholder={micError ? "Digite, cole ou edite as notas da reunião aqui diretamente..." : "Escutando conversa... (Você também pode digitar, colar ou editar os pontos capturados aqui diretamente)"}
                    className="w-full h-32 sm:h-40 bg-transparent text-white font-bold italic leading-relaxed text-center opacity-100 tracking-tight resize-none border-none focus:ring-0 focus:outline-none text-[16px] sm:text-[18px] custom-scrollbar focus:placeholder-white/70"

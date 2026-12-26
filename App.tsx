@@ -16,9 +16,11 @@ import {
 import { getHolidayForDate, syncHolidaysWithAppointments } from './src/utils/holidays';
 import { 
   registerPushNotifications, 
-  scheduleServerPushReminder, 
-  sendTestPushNotification, 
-  requestNotificationPermission 
+  syncPushSchedule,
+  sendTestPushNotification,
+  parseAppointmentTimestamp,
+  formatNormalizedTime,
+  getActivePushSubscription
 } from './src/utils/pushNotifications';
 import { ThemeId, getSavedTheme, applyTheme } from './src/utils/theme';
 import { ThemeSelector } from './src/components/ThemeSelector';
@@ -29,6 +31,8 @@ import {
   presentAppToBase,
   openSupportWhatsApp,
 } from './src/utils/rarbConnect';
+import { DayCardsFullscreenModal } from './src/components/DayCardsFullscreenModal';
+import { getAppointmentStatusInfo } from './src/utils/appointmentStatus';
 
 const LANGUAGES = [
   { id: 'pt', label: 'BR', flag: '🇧🇷', name: 'Português', locale: ptBR },
@@ -108,6 +112,7 @@ const App: React.FC = () => {
     return localStorage.getItem('agendavoz_mirror_id');
   });
   const [isMirrorModalOpen, setIsMirrorModalOpen] = useState(false);
+  const [isCalendarDayOpen, setIsCalendarDayOpen] = useState(false);
 
   // Auto-sync appointments to Firestore if mirroring is active
   useEffect(() => {
@@ -125,7 +130,7 @@ const App: React.FC = () => {
             descricao: app.description || '',
             local: app.location || '',
             categoria: app.category || 'Geral',
-            status: app.hasReport ? 'CONCLUÍDO' : 'PENDENTE',
+            status: getAppointmentStatusInfo(app).label,
             mirrorId: mirrorId,
             duration: app.duration,
             hasReport: app.hasReport,
@@ -163,7 +168,7 @@ const App: React.FC = () => {
           descricao: app.description || '',
           local: app.location || '',
           categoria: app.category || 'Geral',
-          status: app.hasReport ? 'CONCLUÍDO' : 'PENDENTE',
+          status: getAppointmentStatusInfo(app).label,
           mirrorId: newId,
           duration: app.duration,
           hasReport: app.hasReport,
@@ -203,7 +208,7 @@ const App: React.FC = () => {
           descricao: app.description || '',
           local: app.location || '',
           categoria: app.category || 'Geral',
-          status: app.hasReport ? 'CONCLUÍDO' : 'PENDENTE',
+          status: getAppointmentStatusInfo(app).label,
           mirrorId: mirrorId,
           duration: app.duration,
           hasReport: app.hasReport,
@@ -365,47 +370,55 @@ const App: React.FC = () => {
     }
   }, []);
 
-  // Auto-register push if permission is already granted
+  const appointmentsRef = useRef(appointments);
   useEffect(() => {
-    if ('Notification' in window && Notification.permission === 'granted') {
-      registerPushNotifications().then(res => {
-        if (res.success) setIsPushSubscribed(true);
-      }).catch(() => {});
-    }
-  }, []);
-
-  // Sync future appointment reminders to backend push scheduler
-  useEffect(() => {
-    const now = Date.now();
-    appointments.forEach(app => {
-      if (!app.reminders || app.reminders.length === 0) return;
-      const appTimestamp = new Date(`${app.date}T${app.time}`).getTime();
-
-      app.reminders.forEach(reminderMinutes => {
-        const targetTimestamp = appTimestamp - (reminderMinutes * 60000);
-        if (targetTimestamp > now) {
-          let timeStr = `${reminderMinutes} minutos`;
-          if (reminderMinutes === 1440) timeStr = '24 horas';
-          else if (reminderMinutes === 120) timeStr = '2 horas';
-          else if (reminderMinutes === 60) timeStr = '1 hora';
-
-          scheduleServerPushReminder({
-            id: `${app.id}_${app.date}_${app.time}_${reminderMinutes}`,
-            targetTimestamp,
-            title: app.callAlert ? `📞 CHAMADA: ${app.title}` : `AGENDEI - ${app.title}`,
-            body: `Lembrete: seu compromisso começa em ${timeStr}!`,
-            callAlert: app.callAlert,
-            appointmentId: app.id
-          });
-        }
-      });
-    });
+    appointmentsRef.current = appointments;
   }, [appointments]);
 
+  // Auto-register and keep Web Push subscription active when permission is granted
+  useEffect(() => {
+    let cancelled = false;
+
+    const ensurePushReady = async () => {
+      if (typeof window === 'undefined' || !('Notification' in window)) return;
+      if (Notification.permission === 'granted') {
+        const res = await registerPushNotifications(rarbDeviceId);
+        if (!cancelled && res.success) {
+          setIsPushSubscribed(true);
+          await syncPushSchedule(appointmentsRef.current, rarbDeviceId);
+        }
+      } else {
+        const activeSub = await getActivePushSubscription();
+        if (!cancelled) {
+          setIsPushSubscribed(!!activeSub);
+        }
+      }
+    };
+
+    ensurePushReady().catch(() => {});
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        ensurePushReady().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [rarbDeviceId]);
+
+  // Sincroniza todos os compromissos futuros (no horário programado + lembretes antecipados) com o servidor Push
+  useEffect(() => {
+    syncPushSchedule(appointments, rarbDeviceId).catch(() => {});
+  }, [appointments, isPushSubscribed, rarbDeviceId]);
+
   const handleEnablePushNotifications = async () => {
-    const res = await registerPushNotifications();
+    const res = await registerPushNotifications(rarbDeviceId);
     if (res.success) {
       setIsPushSubscribed(true);
+      await syncPushSchedule(appointments, rarbDeviceId);
       alert('Notificações no topo do celular ativadas com sucesso!');
     } else {
       alert(res.message || 'Não foi possível ativar as notificações.');
@@ -413,8 +426,9 @@ const App: React.FC = () => {
   };
 
   const handleTestBackgroundPush = async (callAlert = false) => {
-    const res = await sendTestPushNotification(5, callAlert);
+    const res = await sendTestPushNotification(5, callAlert, rarbDeviceId);
     if (res.success) {
+      setIsPushSubscribed(true);
       alert(res.message);
     } else {
       alert(res.message || 'Erro ao enviar teste');
@@ -541,7 +555,15 @@ const App: React.FC = () => {
   // Request notification permission and check for reminders
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
+      Notification.requestPermission()
+        .then((permission) => {
+          if (permission === 'granted') {
+            return registerPushNotifications(rarbDeviceId).then((res) => {
+              if (res.success) setIsPushSubscribed(true);
+            });
+          }
+        })
+        .catch(() => {});
     }
 
     const playNotificationSound = () => {
@@ -592,15 +614,25 @@ const App: React.FC = () => {
       let updated = false;
 
       appointments.forEach(app => {
-        if (!app.reminders || app.reminders.length === 0) return;
-        
-        const appDate = new Date(`${app.date}T${app.time}`);
-        const diffMinutes = Math.round((appDate.getTime() - now.getTime()) / 60000);
-        
+        if (app.id.startsWith('feriado_') || app.category === 'Feriado') return;
+        const appTs = parseAppointmentTimestamp(app.date, app.time);
+        if (!Number.isFinite(appTs)) return;
+
+        const normalizedTime = formatNormalizedTime(app.time);
+        const diffMinutes = Math.round((appTs - now.getTime()) / 60000);
+        const reminderOffsets = Array.isArray(app.reminders)
+          ? app.reminders.filter((m) => [1440, 120, 60].includes(m))
+          : [];
+
         // Se o evento já passou (mais de 10 min atrás), garante que está marcado como notificado e não dispara
         if (diffMinutes < -10) {
-          app.reminders.forEach(reminderMinutes => {
-            const reminderId = `${app.id}_${app.date}_${app.time}_${reminderMinutes}`;
+          const atTimeKey = `${app.id}_${app.date}_${normalizedTime}_0`;
+          if (!notified[atTimeKey]) {
+            notified[atTimeKey] = true;
+            updated = true;
+          }
+          reminderOffsets.forEach(reminderMinutes => {
+            const reminderId = `${app.id}_${app.date}_${normalizedTime}_${reminderMinutes}`;
             if (!notified[reminderId]) {
               notified[reminderId] = true;
               updated = true;
@@ -609,11 +641,43 @@ const App: React.FC = () => {
           return;
         }
 
-        app.reminders.forEach(reminderMinutes => {
-          // Permite exclusivamente os horários solicitados: 24h (1440), 2h (120) ou 1h (60)
-          if (![1440, 120, 60].includes(reminderMinutes)) return;
+        // 1. Disparo no horário programado do compromisso (janela de 0 a -2 min)
+        const atTimeId = `${app.id}_${app.date}_${normalizedTime}_0`;
+        if (diffMinutes <= 0 && diffMinutes >= -2 && !notified[atTimeId]) {
+          const message = `Compromisso agora às ${normalizedTime}${app.location ? ` • Local: ${app.location}` : ''}`;
 
-          const reminderId = `${app.id}_${app.date}_${app.time}_${reminderMinutes}`;
+          if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator) {
+            navigator.serviceWorker.ready.then(registration => {
+              registration.showNotification(`AGENDEI - ${app.title}`, {
+                body: message,
+                icon: '/icon-192.png',
+                badge: '/icon-192.png',
+                vibrate: app.callAlert ? [600, 200, 600, 200, 600] : [300, 150, 300],
+                tag: `agendei-${app.id}-at_time-${app.date}_${normalizedTime}`,
+                renotify: true,
+                requireInteraction: true,
+                data: {
+                  url: window.location.origin,
+                  callAlert: app.callAlert
+                }
+              } as any);
+            }).catch(e => console.error("Notification at-time error:", e));
+          }
+
+          if (app.callAlert) {
+            setIncomingCall({ app, timeStr: 'Agora' });
+          } else {
+            setActiveReminder({ title: app.title, timeStr: 'Agora' });
+            playNotificationSound();
+          }
+
+          notified[atTimeId] = true;
+          updated = true;
+        }
+
+        // 2. Lembretes antecipados (24h, 2h, 1h)
+        reminderOffsets.forEach(reminderMinutes => {
+          const reminderId = `${app.id}_${app.date}_${normalizedTime}_${reminderMinutes}`;
           
           // Janela estrita de disparo: dentro dos 5 minutos do horário programado
           if (diffMinutes <= reminderMinutes && diffMinutes >= (reminderMinutes - 5) && !notified[reminderId]) {
@@ -629,9 +693,9 @@ const App: React.FC = () => {
                 registration.showNotification('AGENDEI - Lembrete', {
                   body: message,
                   icon: '/icon-192.png',
-                  badge: '/favicon.png',
+                  badge: '/icon-192.png',
                   vibrate: app.callAlert ? [600, 200, 600, 200, 600] : [200, 100, 200],
-                  tag: reminderId,
+                  tag: `agendei-${app.id}-rem_${reminderMinutes}-${app.date}_${normalizedTime}`,
                   renotify: true,
                   data: {
                     url: window.location.origin,
@@ -704,12 +768,25 @@ const App: React.FC = () => {
     if (appData.date) {
       setSelectedDate(new Date(appData.date + 'T12:00:00')); // Use T12:00:00 to avoid timezone shifts
     }
+
+    // Garante assinatura Push ativa ao criar compromisso (gesto do usuário no celular)
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
+      registerPushNotifications(rarbDeviceId).then((res) => {
+        if (res.success) setIsPushSubscribed(true);
+      }).catch(() => {});
+    }
   };
 
   const handleUpdateAppointment = (id: string, appData: Partial<Appointment>) => {
     setAppointments(prev => prev.map(app => 
       app.id === id ? { ...app, ...appData, title: appData.title?.toUpperCase() || app.title } : app
     ));
+
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      registerPushNotifications(rarbDeviceId).then((res) => {
+        if (res.success) setIsPushSubscribed(true);
+      }).catch(() => {});
+    }
 
     // Sync to Firestore if mirroring is active
     if (mirrorId) {
@@ -920,7 +997,7 @@ _Enviado via AGENDEI_`.trim();
     const text = header + (selectedDayRegularAppointments.length > 0 ? `\n` + selectedDayRegularAppointments.map(a => {
       let desc = `• ${a.time} - ${a.title} (${a.duration} min)`;
       if (a.description) desc += `\n  PAUTAS: ${a.description}`;
-      desc += `\n  STATUS: ${a.hasReport ? 'DOCUMENTADO' : 'PENDENTE'}`;
+      desc += `\n  STATUS: ${getAppointmentStatusInfo(a).label}`;
       if (a.category) desc += `\n  CATEGORIA: ${a.category}`;
       if (a.location) desc += `\n  LOCAL: ${a.location}`;
       return desc;
@@ -1381,6 +1458,17 @@ _Enviado via AGENDEI_`.trim();
 
   const handleNextEventDate = handleNextDay;
 
+  const handleCalendarDateSelect = (day: Date) => {
+    setSelectedDate(day);
+    const dateStr = format(day, 'yyyy-MM-dd');
+    const hasRegularApps = appointments.some(
+      (app) => app.date === dateStr && !app.id.startsWith('feriado_') && app.category !== 'Feriado'
+    );
+    if (hasRegularApps) {
+      setIsCalendarDayOpen(true);
+    }
+  };
+
   const activeAppointment = appointments.find(a => a.id === activeAppointmentId) || null;
 
   const renderAppCard = (app: Appointment) => {
@@ -1388,6 +1476,7 @@ _Enviado via AGENDEI_`.trim();
       return null;
     }
     const isReport = app.hasReport;
+    const statusInfo = getAppointmentStatusInfo(app, recordingTimer);
     return (
       <div key={app.id} 
         onClick={() => isReport ? setSelectedReport(reports.find(r => r.appointmentId === app.id) || null) : setActiveAppointmentId(app.id)}
@@ -1412,12 +1501,14 @@ _Enviado via AGENDEI_`.trim();
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 px-2 py-1">
             <div className="flex items-center gap-2">
               <span className="text-[9px] font-black text-white/40 uppercase tracking-wider">Status:</span>
-              {isReport ? (
-                <span className="text-[9px] font-black text-[#FDD835] uppercase bg-[#FDD835]/10 px-1.5 py-0.5 rounded">DOCUMENTADO</span>
-              ) : recordingTimer?.id === app.id && recordingTimer.isRecording ? (
-                <span className="text-[9px] font-black text-[#EF5350] uppercase bg-[#EF5350]/10 px-1.5 py-0.5 rounded animate-pulse">GRAVANDO</span>
+              {statusInfo.key === 'recording' ? (
+                <span className="text-[9px] font-black text-[#EF5350] uppercase bg-[#EF5350]/10 px-1.5 py-0.5 rounded animate-pulse">{statusInfo.label}</span>
+              ) : statusInfo.isReport ? (
+                <span className="text-[9px] font-black text-[#FDD835] uppercase bg-[#FDD835]/10 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
+              ) : statusInfo.isPast ? (
+                <span className="text-[9px] font-black text-emerald-300 uppercase bg-emerald-500/20 border border-emerald-400/30 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
               ) : (
-                <span className="text-[9px] font-black text-white/85 uppercase bg-white/10 px-1.5 py-0.5 rounded">AGENDADO</span>
+                <span className="text-[9px] font-black text-white/85 uppercase bg-white/10 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
               )}
             </div>
 
@@ -1654,7 +1745,7 @@ _Enviado via AGENDEI_`.trim();
         </div>
         
         <h1 className="text-[46px] sm:text-[58px] font-black logo-executive leading-none tracking-tighter text-center mt-2 text-[#FDD835]">AGENDEI</h1>
-        <p className="text-[10.5px] sm:text-[11.5px] font-black text-white uppercase tracking-[0.3em] sm:tracking-[0.4em] mt-1.5 text-center">Agendamento Inteligente</p>
+        <p className="text-[10.5px] sm:text-[11.5px] font-black text-white uppercase tracking-[0.3em] sm:tracking-[0.4em] mt-1.5 text-center">Agenda Inteligente</p>
 
         {!isPro && (
           <button 
@@ -1700,7 +1791,8 @@ _Enviado via AGENDEI_`.trim();
             <CalendarView 
               appointments={appointments} 
               selectedDate={selectedDate} 
-              onDateSelect={setSelectedDate} 
+              onDateSelect={handleCalendarDateSelect}
+              onDateDoubleClick={handleCalendarDateSelect}
               onDelete={() => {}} 
               selectedLanguage={selectedLang} 
             />
@@ -1903,6 +1995,7 @@ _Enviado via AGENDEI_`.trim();
                   <div className="flex flex-col">
                     {selectedDayRegularAppointments.map((app, index, arr) => {
                       const isReport = app.hasReport;
+                      const statusInfo = getAppointmentStatusInfo(app, recordingTimer);
                      return (
                      <div key={app.id} 
                          onClick={() => isReport ? setSelectedReport(reports.find(r => r.appointmentId === app.id) || null) : setActiveAppointmentId(app.id)}
@@ -1919,9 +2012,15 @@ _Enviado via AGENDEI_`.trim();
                                <div className="flex items-center gap-3">
                                  <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Status:</span>
                                  <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${
-                                    isReport ? 'bg-[#FDD835]/20 text-[#FDD835]' : 'bg-white/10 text-white/85'
+                                    statusInfo.key === 'recording'
+                                      ? 'bg-[#EF5350]/10 text-[#EF5350] animate-pulse'
+                                      : statusInfo.isReport
+                                        ? 'bg-[#FDD835]/20 text-[#FDD835]'
+                                        : statusInfo.isPast
+                                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                          : 'bg-white/10 text-white/85'
                                  }`}>
-                                    {isReport ? 'DOCUMENTADO' : 'AGENDADO'}
+                                    {statusInfo.label}
                                  </span>
                                </div>
                                
@@ -2266,7 +2365,19 @@ _Enviado via AGENDEI_`.trim();
                     handleAddAppointment(app);
                     setIsManualModalOpen(false);
                     return true;
-                  }} 
+                  }}
+                  onLiveUpdate={(partial) => {
+                    setManualForm((prev) => ({
+                      ...prev,
+                      title: partial.title ? partial.title.toUpperCase() : prev.title,
+                      date: partial.date || prev.date,
+                      time: partial.time || prev.time,
+                      duration: typeof partial.duration === 'number' ? partial.duration : prev.duration,
+                      category: partial.category || prev.category,
+                      location: partial.location ? partial.location.toUpperCase() : prev.location,
+                      description: partial.description ? partial.description.toUpperCase() : prev.description,
+                    }));
+                  }}
                   appointments={appointments} 
                   currentSelectedDate={selectedDate} 
                   selectedLanguage={selectedLang}
@@ -2308,6 +2419,9 @@ _Enviado via AGENDEI_`.trim();
                    <label className="text-[9px] font-black text-blue-200 uppercase tracking-widest ml-1">Categoria</label>
                    <select className="w-full bg-[#1A2B4C] border-2 border-[#233559] rounded-2xl px-6 py-4 text-xs font-bold text-white appearance-none" value={manualForm.category} onChange={e => setManualForm({...manualForm, category: e.target.value})}>
                      <option value="Geral">GERAL</option>
+                     <option value="Reunião">REUNIÃO</option>
+                     <option value="Visita">VISITA</option>
+                     <option value="Agenda">AGENDA</option>
                      <option value="Saúde">SAÚDE</option>
                      <option value="Trabalho">TRABALHO</option>
                      <option value="Pessoal">PESSOAL</option>
@@ -2659,6 +2773,27 @@ _Enviado via AGENDEI_`.trim();
             </button>
           </div>
         </div>
+      )}
+
+      {isCalendarDayOpen && (
+        <DayCardsFullscreenModal
+          selectedDate={selectedDate}
+          appointments={selectedDayRegularAppointments}
+          allAppointments={appointments}
+          selectedDayHoliday={selectedDayHoliday}
+          selectedLanguage={selectedLang}
+          recordingTimer={recordingTimer}
+          onClose={() => setIsCalendarDayOpen(false)}
+          onSelectDate={(d) => setSelectedDate(d)}
+          onOpenAppointment={(app) => {
+            if (app.hasReport) {
+              setSelectedReport(reports.find((r) => r.appointmentId === app.id) || null);
+            } else {
+              setActiveAppointmentId(app.id);
+            }
+          }}
+          onCreateNew={openCreateModal}
+        />
       )}
 
       <RarbCodingLogo />

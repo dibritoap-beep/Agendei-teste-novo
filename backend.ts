@@ -1,172 +1,195 @@
 import express from "express";
-import { GoogleGenAI, Type } from "@google/genai";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
 
 export const app = express();
 
 app.use(express.json({ limit: '10mb' }));
 
-// Helper to generate a structured executive fallback report matching the approved layout
-const generateFallbackReport = (
-  text: string, 
-  title: string, 
-  dateStr?: string, 
-  timeStr?: string, 
-  locationStr?: string
-) => {
-  const now = new Date();
-  const dateFormatted = dateStr 
-    ? dateStr.split('-').reverse().join('/') 
-    : now.toLocaleDateString('pt-BR');
-  const timeFormatted = timeStr || now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-  const locationFormatted = locationStr || 'Sede / Reunião Executiva';
-  const fullDateExtenso = now.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
-
-  const points = text 
-    ? text.split('\n').filter(l => l.trim()).map(line => `* ${line.replace(/^[-*•>]\s*/, '')}`).join('\n') 
-    : '* Alinhamento das diretrizes e objetivos prioritários da agenda.';
-
-  return `# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
-## ${title ? title.toUpperCase() : 'REUNIÃO EXECUTIVA'}
-
-* **DATA E HORÁRIO:** ${dateFormatted} às ${timeFormatted}
-* **PRESENTES:** Participantes registrados e partes interessadas do compromisso.
-
----
-
-### 1. RESUMO EXECUTIVO
-Durante a sessão de trabalho, foram abordados os tópicos centrais da pauta, analisando o progresso das ações em curso e consolidando os principais direcionamentos operacionais e estratégicos.
-
-### 2. ENCAMINHAMENTOS E DELIBERAÇÕES
-${points}
-* **Acompanhamento:** Registro arquivado com sucesso no histórico executivo do AGENDEI.
-
----
-
-**LOCAL E DATA:**  
-${locationFormatted}, ${fullDateExtenso}.`;
-};
-
 // Helper handler: Health Check
 const handleHealth = (req: express.Request, res: express.Response) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() });
 };
 
+const formatDateBR = (dateStr?: string) => {
+  if (!dateStr) return new Date().toLocaleDateString('pt-BR');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return dateStr.split('-').reverse().join('/');
+  }
+  return dateStr;
+};
+
+const formatDateExtensoBR = (dateStr?: string) => {
+  const baseDate =
+    dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+      ? new Date(`${dateStr}T12:00:00`)
+      : new Date();
+  return baseDate.toLocaleDateString('pt-BR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+};
+
 // Helper handler: Analyze Meeting
 const handleAnalyzeMeeting = async (req: express.Request, res: express.Response) => {
-  const { 
-    transcript = '', 
-    language = 'Português', 
-    termsAccepted = true, 
+  const {
+    transcript = '',
+    language = 'Português',
     activeAppointmentTitle = '',
     activeAppointmentDate = '',
     activeAppointmentTime = '',
-    activeAppointmentLocation = ''
+    activeAppointmentLocation = '',
   } = req.body || {};
-  const apiKey = process.env.GEMINI_API_KEY;
 
+  const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
+  if (!cleanTranscript) {
+    return res.status(400).json({
+      error: "Nenhum comentário ou nota foi informado para gerar a ata.",
+    });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    console.log("GEMINI_API_KEY missing - returning elegant local fallback report.");
-    return res.json({
-      markdownReport: generateFallbackReport(transcript, activeAppointmentTitle, activeAppointmentDate, activeAppointmentTime, activeAppointmentLocation),
-      fullTranscript: transcript,
-      isFallback: true
+    return res.status(500).json({
+      error: "Chave da API Gemini não configurada no servidor.",
     });
   }
 
   try {
-    const ai = new GoogleGenAI({ 
+    const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
-        }
-      }
+        },
+      },
     });
+
+    const formattedDate = formatDateBR(activeAppointmentDate);
+    const formattedTime =
+      activeAppointmentTime ||
+      new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const formattedLocation = activeAppointmentLocation?.trim() || 'Local não informado';
+    const fullDateExtenso = formatDateExtensoBR(activeAppointmentDate);
 
     const contextInfo = `
 Compromisso: ${activeAppointmentTitle || 'Reunião Executiva'}
-Data: ${activeAppointmentDate || new Date().toLocaleDateString('pt-BR')}
-Horário: ${activeAppointmentTime || ''}
-Local: ${activeAppointmentLocation || 'Reunião Presencial / Remota'}
+Data: ${formattedDate}
+Horário: ${formattedTime}
+Local: ${formattedLocation}
+Data por extenso: ${fullDateExtenso}
 `;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: `Contexto do Agendamento:\n${contextInfo}\n\nTranscrição ou Notas Brutas da Reunião:\n"${transcript}"\n\n[PROCESSE CONFORME A ESTRUTURA OFICIAL EXIGIDA]`,
-      config: {
-        systemInstruction: `Você é a inteligência central do sistema "AGENDEI", especializada em redigir Memórias e Atas Executivas de alto padrão institucional em ${language || 'Português'}.
+    const requestPayload = {
+      model: "gemini-helium",
+      input: `Contexto do Compromisso:\n${contextInfo}\n\nComentário completo capturado na reunião (leia na íntegra para compreender tudo, mas NÃO transcreva nem repita o texto integral na ata):\n"${cleanTranscript}"`,
+      system_instruction: `Você é a inteligência executiva do sistema "AGENDEI", especializada em elaborar Atas Executivas sucintas em ${language || 'Português'}.
 
-REGRAS DE FORMATAÇÃO E ESTRUTURA (OBRIGATÓRIO):
-A saída DEVE seguir estritamente o formato abaixo, sem introduções e sem rodapés extras:
+PRINCÍPIO FUNDAMENTAL (OBRIGATÓRIO):
+Você ouve e analisa o comentário inteiro para não perder nenhuma decisão relevante, mas deve construir APENAS um resumo executivo sucinto.
+- PROIBIDO fazer leitura na íntegra, transcrição literal, relato passo a passo de tudo o que foi falado ou reprodução de trechos longos da fala.
+- Elimine saudações, rodeios, repetições, exemplos secundários e comentários paralelos.
+- Sintetize exclusivamente: (1) o que foi discutido e (2) os principais encaminhamentos.
+
+ESTRUTURA OFICIAL OBRIGATÓRIA (siga exatamente este modelo, sem introduções e sem comentários extras):
 
 # MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
-## [TÍTULO DO COMPROMISSO EM MAIÚSCULAS]
+## ${(activeAppointmentTitle || 'REUNIÃO EXECUTIVA').toUpperCase()}
 
-* **DATA E HORÁRIO:** [Data no formato DD/MM/AAAA às HH:MM]
-* **PRESENTES:** [Identifique todas as pessoas mencionadas na transcrição ou notas. Se não houver nomes citados, informe "Participantes da reunião"]
+* **DATA E HORÁRIO:** ${formattedDate} às ${formattedTime}
+* **PRESENTES:** [Liste apenas os nomes citados no comentário; se nenhum nome for citado, informe "Participantes do compromisso"]
 
 ---
 
 ### 1. RESUMO EXECUTIVO
-[Redija um resumo conciso, executivo e de alto nível de tudo o que foi tratado e alinhado na reunião]
+[Redija em NO MÁXIMO 1 parágrafo curto (2 a 4 frases diretas) o que foi discutido e o alinhamento central da reunião.]
 
-### 2. ENCAMINHAMENTOS E DELIBERAÇÕES
-* [Encaminhamento / Ação 1 com responsável e prazo se citados]
-* [Encaminhamento / Ação 2 com responsável e prazo se citados]
-* [Encaminhamento / Ação 3...]
+### 2. PRINCIPAIS ENCAMINHAMENTOS
+* [Encaminhamento principal 1 — objetivo, curto, com responsável e prazo somente se mencionados]
+* [Encaminhamento principal 2 — objetivo, curto]
+(Liste apenas os encaminhamentos concretos e essenciais, no máximo 5 tópicos curtos. Caso não haja ações futuras explícitas, registre de 1 a 2 sínteses objetivas das definições do encontro.)
 
 ---
 
 **LOCAL E DATA:**  
-[Local informado no agendamento ou cidade], [Data completa por extenso, ex: 26 de Outubro de 2026].
+${formattedLocation}, ${fullDateExtenso}.
 
-Diretrizes adicionais:
+DIRETRIZES ADICIONAIS:
 1. Idioma: Português do Brasil (PT-BR).
-2. Não utilize emojis no texto para assegurar perfeita compatibilidade de exportação para PDF e Word.
-3. Seja formal, claro e focado nas decisões tomadas e nos encaminhamentos.`,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
+2. Não utilize emojis para garantir compatibilidade perfeita na exportação em PDF e Word.
+3. Não invente nomes, datas, prazos ou decisões não mencionados no comentário ou no contexto.`,
+      store: false,
+      generation_config: {
+        thinking_level: "low" as const,
+      },
+      response_format: {
+        type: "text" as const,
+        mime_type: "application/json" as const,
+        schema: {
+          type: "object",
           properties: {
-            markdownReport: { type: Type.STRING },
-            fullTranscript: { type: Type.STRING }
+            markdownReport: {
+              type: "string",
+              description: "Ata executiva sucinta em Markdown com resumo do que foi discutido e principais encaminhamentos, sem transcrição na íntegra.",
+            },
           },
-          required: ["markdownReport", "fullTranscript"]
+          required: ["markdownReport"],
+        },
+      },
+    };
+
+    let interaction: any;
+    let lastErr: any;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        interaction = await ai.interactions.create(requestPayload);
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        const status = err?.status || err?.statusCode;
+        if (attempt === 0 && (!status || status === 429 || status >= 500)) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
         }
+        throw err;
       }
-    });
-    
-    let text = (response.text || '').trim();
-    if (text.startsWith('```')) {
-      text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
     }
-    
+
+    if (!interaction && lastErr) {
+      throw lastErr;
+    }
+
+    let text = (interaction?.output_text || '').trim();
+    if (text.startsWith('```')) {
+      text = text.replace(/^```(?:json|markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
+    }
+
     try {
       const jsonResponse = JSON.parse(text);
-      if (jsonResponse && jsonResponse.markdownReport) {
+      if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
         return res.json({
-          markdownReport: jsonResponse.markdownReport,
-          fullTranscript: jsonResponse.fullTranscript || transcript
+          markdownReport: jsonResponse.markdownReport.trim(),
         });
       }
-    } catch (e) {
-      console.log("JSON parse error on Gemini output, proceeding with formatted text:", e);
+    } catch {
+      if (text && !text.startsWith('{') && text.includes('#')) {
+        return res.json({
+          markdownReport: text,
+        });
+      }
     }
 
-    return res.json({
-      markdownReport: text.startsWith('{') 
-        ? generateFallbackReport(transcript, activeAppointmentTitle, activeAppointmentDate, activeAppointmentTime, activeAppointmentLocation) 
-        : (text || generateFallbackReport(transcript, activeAppointmentTitle, activeAppointmentDate, activeAppointmentTime, activeAppointmentLocation)),
-      fullTranscript: transcript
+    return res.status(502).json({
+      error: "Não foi possível gerar o resumo executivo da ata. Tente novamente.",
     });
-
   } catch (error: any) {
-    console.error("Gemini Error - generating beautiful local fallback:", error);
-    return res.json({
-      markdownReport: generateFallbackReport(transcript, activeAppointmentTitle, activeAppointmentDate, activeAppointmentTime, activeAppointmentLocation),
-      fullTranscript: transcript,
-      isFallback: true
+    console.error("Analyze Meeting Error:", error);
+    return res.status(502).json({
+      error: error?.message || "Erro ao processar a ata executiva no servidor.",
     });
   }
 };
@@ -192,91 +215,102 @@ const handleVoiceAssistant = async (req: express.Request, res: express.Response)
     });
 
     const today = new Date().toISOString().split('T')[0];
-    const now = new Date().toLocaleTimeString();
+    const now = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const userSelectedDate = selectedDate ? new Date(selectedDate).toISOString().split('T')[0] : today;
 
-    const createAppointmentTool = {
-      name: 'create_appointment',
-      description: 'Cria um novo compromisso na agenda do usuário.',
-      parameters: {
-        type: Type.OBJECT,
-        properties: {
-          titulo: { type: Type.STRING, description: 'Título do compromisso (ex: Reunião de Vendas)' },
-          data_inicio: { type: Type.STRING, description: 'Data e hora de início no formato ISO 8601 (ex: 2023-10-27T10:00:00)' },
-          data_fim: { type: Type.STRING, description: 'Data e hora de término no formato ISO 8601' },
-          descricao: { type: Type.STRING, description: 'Breve descrição do compromisso' },
-          local: { type: Type.STRING, description: 'Local da reunião ou link' },
-          categoria: { type: Type.STRING, description: 'Categoria (Trabalho, Pessoal, Urgente, Saúde)' },
-          me_ligar_antes: { type: Type.BOOLEAN, description: 'Se o usuário deseja um alerta de ligação simulada antes do evento' }
-        },
-        required: ['titulo', 'data_inicio']
-      }
-    };
+    const formattedHistory = Array.isArray(history) && history.length > 0
+      ? history.map((msg: any) => `${msg.role === 'user' ? 'Usuário' : 'Assistente'}: ${msg.parts?.[0]?.text || ''}`).join('\n')
+      : '';
 
-    const formattedHistory = history ? history.map((msg: any) => {
-      return `${msg.role === 'user' ? 'Usuário' : 'Assistente'}: ${msg.parts[0].text}`;
-    }).join('\n') : '';
+    const promptInput = formattedHistory
+      ? `Histórico recente:\n${formattedHistory}\n\nFala do usuário para agendamento:\n"${message}"`
+      : `Fala do usuário para agendamento:\n"${message}"`;
 
-    const promptContext = `
-    Histórico da conversa:
-    ${formattedHistory}
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: promptInput,
+      system_instruction: `Você é a inteligência de captação por voz do aplicativo AGENDEI.
+Sua tarefa é interpretar a fala do usuário e preencher com precisão os 4 itens do cartão de agendamento:
+1. O QUE É O COMPROMISSO: classifique o tipo principal exatamente como "Reunião", "Visita" ou "Agenda" em "tipo_compromisso", e preencha "titulo" com o nome claro do compromisso (ex: "Reunião com João", "Visita Técnica", "Agenda Dra. Maria").
+2. HORÁRIO E DATA: interprete data e hora faladas em "data_inicio" no formato "YYYY-MM-DDTHH:mm:00" (ex: "às 15h" -> 15:00, "9 e meia" -> 09:30, "3 da tarde" -> 15:00, "meio-dia" -> 12:00).
+   - DATA REAL ATUAL: ${today}
+   - HORA ATUAL: ${now}
+   - DATA SELECIONADA NO CALENDÁRIO: ${userSelectedDate}
+   - Se o usuário disser "hoje" ou "amanhã", use a data real relativa a ${today}.
+   - Se o usuário NÃO citar uma data específica, use a data selecionada no calendário (${userSelectedDate}).
+3. LOCAL: extraia exatamente o local citado pelo usuário (ex: "Escritório Central", "Sala 2", "Prefeitura de Campinas", "Google Meet"). Se não houver local falado, retorne "".
+4. ASSUNTOS: extraia todos os assuntos, pautas ou objetivos citados (ex: "Orçamento anual, metas e contrato"). Se não houver assuntos falados, retorne "".
 
-    Mensagem atual do Usuário: ${message}
-    `;
-
-    if (message.toLowerCase().includes('teste')) {
-      return res.json({
-        text: "Ok, agendei a reunião.",
-        toolCalls: [{
-          name: 'create_appointment',
-          args: {
-            titulo: 'Reunião de Teste',
-            data_inicio: '2026-07-09T15:00:00',
-            descricao: 'Teste de voz',
-            local: 'Escritório',
-            categoria: 'Trabalho'
-          }
-        }]
-      });
-    }
-
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: promptContext,
-      config: {
-        systemInstruction: `Você é a "Vicky", uma assistente de voz elegante e supereficiente para uma agenda inteligente. 
-        Sua voz deve ser prestativa, curta e focada em produtividade.
-        
-        DATA REAL ATUAL: ${today} (ANO: 2026)
-        HORA ATUAL: ${now}
-        DATA SELECIONADA PELO USUÁRIO NA INTERFACE: ${userSelectedDate}
-        
-        REGRAS:
-        1. Se o usuário pedir para agendar "hoje", "amanhã" ou datas relativas, considere a DATA REAL ATUAL.
-        2. Se o usuário disser "agende para este dia", "marque para o dia selecionado" ou não especificar a data, assuma que ele quer agendar na DATA SELECIONADA PELO USUÁRIO NA INTERFACE (${userSelectedDate}).
-        3. OBRIGATÓRIO: Sempre que o usuário solicitar um agendamento ou compromisso, você DEVE EXECUTAR A FERRAMENTA "create_appointment". Não apenas responda no texto, execute a ferramenta!
-        4. Seja concisa. Não dê respostas longas.
-        5. Se o usuário apenas conversar, responda de forma amigável e profissional.
-        6. Idioma: Português do Brasil.`,
-        tools: [{ functionDeclarations: [createAppointmentTool] }]
+Sempre defina is_scheduling=true quando o usuário descrever um compromisso, reunião, visita, agenda, horário, local ou assunto para agendar.`,
+      store: false,
+      generation_config: {
+        thinking_level: "low",
+      },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            is_scheduling: { type: "boolean" },
+            tipo_compromisso: {
+              type: "string",
+              description: "Deve ser 'Reunião', 'Visita' ou 'Agenda'."
+            },
+            titulo: { type: "string" },
+            data_inicio: { type: "string" },
+            duracao_minutos: { type: "integer" },
+            local: { type: "string" },
+            assuntos: { type: "string" },
+            me_ligar_antes: { type: "boolean" },
+            resposta_curta: { type: "string" }
+          },
+          required: [
+            "is_scheduling",
+            "tipo_compromisso",
+            "titulo",
+            "data_inicio",
+            "local",
+            "assuntos"
+          ]
+        }
       }
     });
 
-    let responseText = response.text || '';
-    let toolCalls: any[] = [];
+    const rawOutput = (interaction.output_text || '').trim();
+    const cleanedJson = rawOutput
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
 
-    if (response.functionCalls && response.functionCalls.length > 0) {
-      for (const call of response.functionCalls) {
-        toolCalls.push({
-          name: call.name,
-          args: call.args
-        });
-      }
-    }
+    const parsed = JSON.parse(cleanedJson || '{}');
+    const rawType = String(parsed.tipo_compromisso || '').toLowerCase();
+    const normalizedType = rawType.includes('reuni')
+      ? 'Reunião'
+      : rawType.includes('visit')
+        ? 'Visita'
+        : 'Agenda';
 
-    res.json({ 
-      text: responseText, 
-      toolCalls: toolCalls
+    const rawLocal = String(parsed.local || '').trim();
+    const normalizedLocal = /^(não informado|nao informado|não definido|nao definido|nenhum|n\/a)$/i.test(rawLocal)
+      ? ''
+      : rawLocal;
+
+    const args = {
+      titulo: String(parsed.titulo || '').trim() || normalizedType,
+      data_inicio: String(parsed.data_inicio || `${userSelectedDate}T09:00:00`),
+      duration: Number(parsed.duracao_minutos) > 0 ? Number(parsed.duracao_minutos) : 30,
+      descricao: String(parsed.assuntos || '').trim(),
+      local: normalizedLocal,
+      categoria: normalizedType,
+      me_ligar_antes: !!parsed.me_ligar_antes,
+    };
+
+    return res.json({
+      text: parsed.resposta_curta || "Compromisso interpretado com sucesso.",
+      toolCalls: parsed.is_scheduling !== false
+        ? [{ name: 'create_appointment', args }]
+        : [],
     });
   } catch (error: any) {
     console.error("Voice Assistant Error:", error);
@@ -287,11 +321,11 @@ const handleVoiceAssistant = async (req: express.Request, res: express.Response)
 // ==========================================
 // WEB PUSH NOTIFICATIONS (BACKGROUND ALERTS)
 // ==========================================
-// Chaves VAPID permanentes padrão do AGENDEI (podem ser sobrescritas por variáveis de ambiente na Vercel)
+// Chaves VAPID permanentes padrão do AGENDEI (podem ser sobrescritas por variáveis de ambiente)
 const DEFAULT_VAPID_PUBLIC = 'BIUatPKLDp5ebV9MQvxz1Ik4imaKcU6me0cRGO1EuzKGHtLa2ZZ-4PuKwCaKUAtosZTow8H7SMPWDhofsFDLJwE';
 const DEFAULT_VAPID_PRIVATE = 'XLaVilpQrkezGVP7A_b9WBZa22kRwRa9O6eekWB_r4M';
 
-let vapidKeys = {
+const vapidKeys = {
   publicKey: process.env.VAPID_PUBLIC_KEY || DEFAULT_VAPID_PUBLIC,
   privateKey: process.env.VAPID_PRIVATE_KEY || DEFAULT_VAPID_PRIVATE
 };
@@ -306,179 +340,393 @@ try {
   console.error("Vapid initialization error:", err);
 }
 
-// In-memory subscription storage (survives requests in node process)
-const pushSubscriptions = new Set<string>();
+interface StoredSubscription {
+  endpoint: string;
+  deviceId?: string;
+  subscription: webpush.PushSubscription;
+  updatedAt: number;
+}
 
 interface ScheduledPushItem {
   id: string;
+  deviceId?: string;
   targetTimestamp: number;
   title: string;
   body: string;
   callAlert: boolean;
   appointmentId?: string;
+  kind?: 'at_time' | 'reminder' | 'test';
+  tag?: string;
 }
 
-let scheduledPushes: ScheduledPushItem[] = [];
+interface PushStoreData {
+  subscriptions: StoredSubscription[];
+  scheduledPushes: ScheduledPushItem[];
+  dispatchedIds: Record<string, number>;
+}
 
-// Background dispatcher loop: checks every 10 seconds if any push reminder is due
-setInterval(async () => {
-  const now = Date.now();
-  const due = scheduledPushes.filter(item => item.targetTimestamp <= now);
-  if (due.length === 0) return;
+const resolvePushStorePath = (): string => {
+  const preferredDir = process.env.PUSH_STORE_DIR
+    ? path.resolve(process.env.PUSH_STORE_DIR)
+    : path.join(process.cwd(), '.data');
+  try {
+    fs.mkdirSync(preferredDir, { recursive: true });
+    fs.accessSync(preferredDir, fs.constants.W_OK);
+    return path.join(preferredDir, 'push-store.json');
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'agendei-data');
+    try {
+      fs.mkdirSync(fallbackDir, { recursive: true });
+    } catch {
+      // ignore fallback mkdir errors
+    }
+    return path.join(fallbackDir, 'push-store.json');
+  }
+};
 
-  // Remove processed items
-  scheduledPushes = scheduledPushes.filter(item => item.targetTimestamp > now);
+const PUSH_STORE_FILE = resolvePushStorePath();
 
-  for (const item of due) {
-    const payload = JSON.stringify({
-      title: item.title,
-      body: item.body,
-      callAlert: item.callAlert,
-      appointmentId: item.appointmentId,
-      url: item.callAlert ? `/?call=true&title=${encodeURIComponent(item.title)}` : '/'
-    });
+const loadPushStore = (): PushStoreData => {
+  try {
+    if (fs.existsSync(PUSH_STORE_FILE)) {
+      const raw = fs.readFileSync(PUSH_STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      return {
+        subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+        scheduledPushes: Array.isArray(parsed.scheduledPushes) ? parsed.scheduledPushes : [],
+        dispatchedIds: parsed.dispatchedIds && typeof parsed.dispatchedIds === 'object' ? parsed.dispatchedIds : {},
+      };
+    }
+  } catch (err) {
+    console.warn("Não foi possível carregar push-store.json, iniciando vazio:", err);
+  }
+  return { subscriptions: [], scheduledPushes: [], dispatchedIds: {} };
+};
 
-    for (const subStr of pushSubscriptions) {
-      try {
-        const sub = JSON.parse(subStr);
-        await webpush.sendNotification(sub, payload);
-      } catch (err: any) {
-        if (err.statusCode === 404 || err.statusCode === 410) {
-          pushSubscriptions.delete(subStr);
-        } else {
-          console.error("Error dispatching background push:", err);
+let pushStore: PushStoreData = loadPushStore();
+
+const savePushStore = () => {
+  try {
+    // Limpar IDs disparados há mais de 7 dias para manter o arquivo enxuto
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const [key, ts] of Object.entries(pushStore.dispatchedIds)) {
+      if (typeof ts !== 'number' || ts < cutoff) {
+        delete pushStore.dispatchedIds[key];
+      }
+    }
+
+    const dir = path.dirname(PUSH_STORE_FILE);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpFile = `${PUSH_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(pushStore, null, 2), 'utf8');
+    fs.renameSync(tmpFile, PUSH_STORE_FILE);
+  } catch (err) {
+    console.warn("Erro ao persistir push-store.json:", err);
+  }
+};
+
+const isValidPushSubscription = (sub: any): sub is webpush.PushSubscription => {
+  if (!sub || typeof sub !== 'object' || typeof sub.endpoint !== 'string') return false;
+  try {
+    const parsedUrl = new URL(sub.endpoint);
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') return false;
+  } catch {
+    return false;
+  }
+  return !!sub.keys && typeof sub.keys.p256dh === 'string' && typeof sub.keys.auth === 'string';
+};
+
+const sanitizeDeviceId = (raw: any): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().slice(0, 120);
+  return cleaned || undefined;
+};
+
+const upsertSubscription = (subscription: webpush.PushSubscription, deviceId?: string) => {
+  const idx = pushStore.subscriptions.findIndex((s) => s.endpoint === subscription.endpoint);
+  const entry: StoredSubscription = {
+    endpoint: subscription.endpoint,
+    deviceId: deviceId || (idx >= 0 ? pushStore.subscriptions[idx].deviceId : undefined),
+    subscription,
+    updatedAt: Date.now(),
+  };
+  if (idx >= 0) {
+    pushStore.subscriptions[idx] = entry;
+  } else {
+    pushStore.subscriptions.push(entry);
+  }
+  savePushStore();
+};
+
+const getTargetSubscriptions = (deviceId?: string): StoredSubscription[] => {
+  if (deviceId) {
+    const matching = pushStore.subscriptions.filter((s) => s.deviceId === deviceId);
+    if (matching.length > 0) return matching;
+  }
+  // Fallback para assinaturas legadas sem deviceId quando não há vínculo específico
+  if (!deviceId) {
+    return pushStore.subscriptions;
+  }
+  const unmapped = pushStore.subscriptions.filter((s) => !s.deviceId);
+  return unmapped;
+};
+
+let isDispatchingPushes = false;
+
+const dispatchDuePushes = async (): Promise<{ processed: number; sentNotifications: number }> => {
+  if (isDispatchingPushes) {
+    return { processed: 0, sentNotifications: 0 };
+  }
+  isDispatchingPushes = true;
+  try {
+    const now = Date.now();
+    const due = pushStore.scheduledPushes.filter((item) => item.targetTimestamp <= now);
+    if (due.length === 0) {
+      return { processed: 0, sentNotifications: 0 };
+    }
+
+    pushStore.scheduledPushes = pushStore.scheduledPushes.filter((item) => item.targetTimestamp > now);
+    for (const item of due) {
+      if (item.id && item.kind !== 'test') {
+        pushStore.dispatchedIds[item.id] = now;
+      }
+    }
+    savePushStore();
+
+    let sentNotifications = 0;
+    const deadEndpoints = new Set<string>();
+
+    for (const item of due) {
+      const targets = getTargetSubscriptions(item.deviceId);
+      if (targets.length === 0) continue;
+
+      const payload = JSON.stringify({
+        title: item.title,
+        body: item.body,
+        callAlert: item.callAlert,
+        appointmentId: item.appointmentId,
+        kind: item.kind || 'at_time',
+        tag: item.tag,
+        timestamp: item.targetTimestamp,
+        url: item.callAlert ? `/?call=true&title=${encodeURIComponent(item.title)}` : '/'
+      });
+
+      for (const target of targets) {
+        try {
+          await webpush.sendNotification(target.subscription, payload);
+          sentNotifications++;
+        } catch (err: any) {
+          if (err?.statusCode === 404 || err?.statusCode === 410) {
+            deadEndpoints.add(target.endpoint);
+          } else {
+            console.error("Error dispatching background push:", err?.message || err);
+          }
         }
       }
     }
-  }
-}, 10000);
 
-const handleGetVapidKey = (req: express.Request, res: express.Response) => {
+    if (deadEndpoints.size > 0) {
+      pushStore.subscriptions = pushStore.subscriptions.filter((s) => !deadEndpoints.has(s.endpoint));
+      savePushStore();
+    }
+
+    return { processed: due.length, sentNotifications };
+  } finally {
+    isDispatchingPushes = false;
+  }
+};
+
+// Background dispatcher loop: verifica a cada 5 segundos para disparar no horário exato programado
+setInterval(() => {
+  dispatchDuePushes().catch((err) => console.error("Push loop error:", err));
+}, 5000);
+
+const handleGetVapidKey = (_req: express.Request, res: express.Response) => {
   res.json({ publicKey: vapidKeys.publicKey });
 };
 
+const handlePushStatus = (req: express.Request, res: express.Response) => {
+  const deviceId = sanitizeDeviceId(req.query.deviceId);
+  const subsForDevice = deviceId
+    ? pushStore.subscriptions.filter((s) => s.deviceId === deviceId).length
+    : pushStore.subscriptions.length;
+  const scheduledForDevice = deviceId
+    ? pushStore.scheduledPushes.filter((p) => p.deviceId === deviceId).length
+    : pushStore.scheduledPushes.length;
+  res.json({
+    ok: true,
+    subscriptions: subsForDevice,
+    totalSubscriptions: pushStore.subscriptions.length,
+    scheduledCount: scheduledForDevice,
+  });
+};
+
 const handlePushSubscribe = (req: express.Request, res: express.Response) => {
-  const { subscription } = req.body || {};
-  if (!subscription || !subscription.endpoint) {
+  const { subscription, deviceId } = req.body || {};
+  if (!isValidPushSubscription(subscription)) {
     return res.status(400).json({ error: "Assinatura Push inválida" });
   }
 
-  pushSubscriptions.add(JSON.stringify(subscription));
-  res.json({ success: true, count: pushSubscriptions.size });
+  upsertSubscription(subscription, sanitizeDeviceId(deviceId));
+  res.json({ success: true, count: pushStore.subscriptions.length });
 };
 
 const handlePushTest = async (req: express.Request, res: express.Response) => {
-  const { delaySeconds = 5, callAlert = false, title, body } = req.body || {};
+  const { delaySeconds = 5, callAlert = false, title, body, deviceId } = req.body || {};
+  const cleanDeviceId = sanitizeDeviceId(deviceId);
+  const delayNum = Math.max(0, Math.min(300, Number(delaySeconds) || 0));
 
-  const notifTitle = title || (callAlert ? '📞 LIGAÇÃO: AGENDEI IA' : 'AGENDEI - Alerta de Compromisso');
-  const notifBody = body || (callAlert ? 'Chamada urgente: Reunião Executiva em 5 minutos!' : 'Seu compromisso agendado começa em breve!');
+  const notifTitle = String(title || (callAlert ? '📞 LIGAÇÃO: AGENDEI IA' : 'AGENDEI - Alerta de Compromisso')).slice(0, 140);
+  const notifBody = String(body || (callAlert ? 'Chamada urgente: Reunião Executiva em instantes!' : 'Seu compromisso agendado começa agora!')).slice(0, 300);
 
-  if (delaySeconds > 0) {
-    // Schedule to fire in delaySeconds (ideal for user locking phone/closing app)
-    scheduledPushes.push({
-      id: `test_${Date.now()}`,
-      targetTimestamp: Date.now() + (delaySeconds * 1000),
+  if (delayNum > 0) {
+    pushStore.scheduledPushes.push({
+      id: `test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      deviceId: cleanDeviceId,
+      targetTimestamp: Date.now() + (delayNum * 1000),
       title: notifTitle,
       body: notifBody,
-      callAlert: !!callAlert
+      callAlert: !!callAlert,
+      kind: 'test',
+      tag: `agendei-test-${Date.now()}`
     });
-    return res.json({ 
-      success: true, 
-      message: `Notificação agendada para daqui a ${delaySeconds} segundos. Você pode bloquear a tela ou fechar o app para testar!` 
+    savePushStore();
+    return res.json({
+      success: true,
+      message: `Notificação agendada para daqui a ${delayNum} segundos. Você pode bloquear a tela ou fechar o app para testar!`
     });
   }
 
-  // Immediate push
+  const targets = cleanDeviceId
+    ? (pushStore.subscriptions.filter((s) => s.deviceId === cleanDeviceId).length > 0
+      ? pushStore.subscriptions.filter((s) => s.deviceId === cleanDeviceId)
+      : pushStore.subscriptions)
+    : pushStore.subscriptions;
+
   const payload = JSON.stringify({
     title: notifTitle,
     body: notifBody,
     callAlert: !!callAlert,
+    kind: 'test',
+    tag: `agendei-test-${Date.now()}`,
+    timestamp: Date.now(),
     url: callAlert ? `/?call=true&title=${encodeURIComponent(notifTitle)}` : '/'
   });
 
   let sent = 0;
-  for (const subStr of pushSubscriptions) {
+  const deadEndpoints = new Set<string>();
+  for (const target of targets) {
     try {
-      const sub = JSON.parse(subStr);
-      await webpush.sendNotification(sub, payload);
+      await webpush.sendNotification(target.subscription, payload);
       sent++;
     } catch (err: any) {
-      if (err.statusCode === 404 || err.statusCode === 410) {
-        pushSubscriptions.delete(subStr);
+      if (err?.statusCode === 404 || err?.statusCode === 410) {
+        deadEndpoints.add(target.endpoint);
       }
     }
+  }
+  if (deadEndpoints.size > 0) {
+    pushStore.subscriptions = pushStore.subscriptions.filter((s) => !deadEndpoints.has(s.endpoint));
+    savePushStore();
   }
 
   res.json({ success: true, sent });
 };
 
 const handlePushSchedule = (req: express.Request, res: express.Response) => {
-  const { id, targetTimestamp, title, body, callAlert, appointmentId } = req.body || {};
-  if (!targetTimestamp || !title) {
+  const { id, deviceId, targetTimestamp, title, body, callAlert, appointmentId, kind, tag } = req.body || {};
+  const ts = Number(targetTimestamp);
+  if (!Number.isFinite(ts) || !title) {
     return res.status(400).json({ error: "Parâmetros incompletos" });
   }
 
-  // Se o alarme for no passado, descarta imediatamente para nunca disparar notificações indevidas
-  if (targetTimestamp <= Date.now()) {
+  if (ts <= Date.now() - 30_000) {
     return res.json({ success: true, ignored: true, reason: "Timestamp no passado" });
   }
 
-  // Filter out any existing push with this ID to avoid duplicates
-  scheduledPushes = scheduledPushes.filter(p => p.id !== id);
+  const itemId = String(id || `rem_${Date.now()}`).slice(0, 180);
+  if (pushStore.dispatchedIds[itemId]) {
+    return res.json({ success: true, alreadyDispatched: true });
+  }
 
-  scheduledPushes.push({
-    id: id || `rem_${Date.now()}`,
-    targetTimestamp,
-    title,
-    body: body || 'Compromisso agendado no AGENDEI',
+  pushStore.scheduledPushes = pushStore.scheduledPushes.filter((p) => p.id !== itemId);
+  pushStore.scheduledPushes.push({
+    id: itemId,
+    deviceId: sanitizeDeviceId(deviceId),
+    targetTimestamp: ts,
+    title: String(title).slice(0, 140),
+    body: String(body || 'Compromisso agendado no AGENDEI').slice(0, 320),
     callAlert: !!callAlert,
-    appointmentId
+    appointmentId: typeof appointmentId === 'string' ? appointmentId.slice(0, 80) : undefined,
+    kind: kind === 'reminder' ? 'reminder' : 'at_time',
+    tag: typeof tag === 'string' ? tag.slice(0, 140) : undefined,
   });
+  savePushStore();
 
-  res.json({ success: true, scheduledCount: scheduledPushes.length });
+  res.json({ success: true, scheduledCount: pushStore.scheduledPushes.length });
 };
 
-const handlePushCron = async (req: express.Request, res: express.Response) => {
+const handlePushSync = async (req: express.Request, res: express.Response) => {
+  const { deviceId, subscription, items } = req.body || {};
+  const cleanDeviceId = sanitizeDeviceId(deviceId);
+  if (!cleanDeviceId || !Array.isArray(items)) {
+    return res.status(400).json({ error: "deviceId e lista items são obrigatórios" });
+  }
+
+  if (subscription && isValidPushSubscription(subscription)) {
+    upsertSubscription(subscription, cleanDeviceId);
+  }
+
   const now = Date.now();
-  const due = scheduledPushes.filter(item => item.targetTimestamp <= now);
-  
-  if (due.length === 0) {
-    return res.json({ success: true, processed: 0, pending: scheduledPushes.length, timestamp: now });
-  }
+  const nextItems: ScheduledPushItem[] = [];
 
-  // Remove processed items
-  scheduledPushes = scheduledPushes.filter(item => item.targetTimestamp > now);
+  for (const raw of items.slice(0, 500)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ts = Number(raw.targetTimestamp);
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 140) : '';
+    const itemId = typeof raw.id === 'string' ? raw.id.trim().slice(0, 180) : '';
+    if (!itemId || !title || !Number.isFinite(ts)) continue;
+    if (ts <= now - 30_000) continue;
+    if (pushStore.dispatchedIds[itemId]) continue;
 
-  let sentCount = 0;
-  for (const item of due) {
-    const payload = JSON.stringify({
-      title: item.title,
-      body: item.body,
-      callAlert: item.callAlert,
-      appointmentId: item.appointmentId,
-      url: item.callAlert ? `/?call=true&title=${encodeURIComponent(item.title)}` : '/'
+    nextItems.push({
+      id: itemId,
+      deviceId: cleanDeviceId,
+      targetTimestamp: ts,
+      title,
+      body: String(raw.body || 'Compromisso agendado no AGENDEI').slice(0, 320),
+      callAlert: !!raw.callAlert,
+      appointmentId: typeof raw.appointmentId === 'string' ? raw.appointmentId.slice(0, 80) : undefined,
+      kind: raw.kind === 'reminder' ? 'reminder' : 'at_time',
+      tag: typeof raw.tag === 'string' ? raw.tag.slice(0, 140) : undefined,
     });
-
-    for (const subStr of pushSubscriptions) {
-      try {
-        const sub = JSON.parse(subStr);
-        await webpush.sendNotification(sub, payload);
-        sentCount++;
-      } catch (err: any) {
-        if (err.statusCode === 404 || err.statusCode === 410) {
-          pushSubscriptions.delete(subStr);
-        } else {
-          console.error("Error dispatching background push in cron:", err);
-        }
-      }
-    }
   }
+
+  // Preserva pushes de outros dispositivos e testes curtos ativos; substitui apenas agendamentos deste aparelho
+  pushStore.scheduledPushes = pushStore.scheduledPushes.filter(
+    (p) => p.deviceId !== cleanDeviceId || p.kind === 'test'
+  );
+  pushStore.scheduledPushes.push(...nextItems);
+  savePushStore();
+
+  // Caso algum item esteja exatamente no momento de disparo, processa imediatamente
+  await dispatchDuePushes();
 
   res.json({
     success: true,
-    processed: due.length,
-    sentNotifications: sentCount,
-    remainingScheduled: scheduledPushes.length
+    syncedCount: nextItems.length,
+    totalScheduled: pushStore.scheduledPushes.length,
+  });
+};
+
+const handlePushCron = async (_req: express.Request, res: express.Response) => {
+  const result = await dispatchDuePushes();
+  res.json({
+    success: true,
+    processed: result.processed,
+    sentNotifications: result.sentNotifications,
+    remainingScheduled: pushStore.scheduledPushes.length,
+    timestamp: Date.now(),
   });
 };
 
@@ -495,6 +743,9 @@ app.post("/voice-assistant", handleVoiceAssistant);
 app.get("/api/push-vapid-public-key", handleGetVapidKey);
 app.get("/push-vapid-public-key", handleGetVapidKey);
 
+app.get("/api/push-status", handlePushStatus);
+app.get("/push-status", handlePushStatus);
+
 app.post("/api/push-subscribe", handlePushSubscribe);
 app.post("/push-subscribe", handlePushSubscribe);
 
@@ -503,6 +754,9 @@ app.post("/push-test", handlePushTest);
 
 app.post("/api/push-schedule", handlePushSchedule);
 app.post("/push-schedule", handlePushSchedule);
+
+app.post("/api/push-sync", handlePushSync);
+app.post("/push-sync", handlePushSync);
 
 app.get("/api/cron/check-reminders", handlePushCron);
 app.get("/cron/check-reminders", handlePushCron);

@@ -7,14 +7,26 @@ app.use(express.json({ limit: '10mb' }));
 
 app.post("/api/analyze-meeting", async (req, res) => {
   try {
-    const { transcript, language, termsAccepted, activeAppointmentTitle } = req.body;
-    const apiKey = process.env.GEMINI_API_KEY;
+    const {
+      transcript = '',
+      language = 'Português',
+      activeAppointmentTitle = '',
+      activeAppointmentDate = '',
+      activeAppointmentTime = '',
+      activeAppointmentLocation = '',
+    } = req.body || {};
 
+    const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
+    if (!cleanTranscript) {
+      return res.status(400).json({ error: "Nenhum comentário ou nota foi informado para gerar a ata." });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
     }
 
-    const ai = new GoogleGenAI({ 
+    const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: {
@@ -23,65 +35,82 @@ app.post("/api/analyze-meeting", async (req, res) => {
       }
     });
 
-    const interaction = await ai.interactions.create({ 
-      model: "gemini-2.0-flash",
-      input: `Transcrição: "${transcript}${termsAccepted ? '\n\n[LI E ACEITO AS RESPONSABILIDADES]' : ''}"`,
-      system_instruction: `Analise e processe transcrições de reuniões em ${language}.
-      
-      # PERSONA: "CÉREBRO DA AGENDA DE VOZ INTELIGENTE"
-      Você é a inteligência central de um aplicativo SaaS (Software as a Service) de produtividade. Sua missão é transformar áudios confusos de reuniões em memórias executivas de alto valor, organizadas para tablets e celulares.
-      
-      # PROTOCOLO DE SEGURANÇA E TERMOS LEGAIS
-      Você só deve processar informações se a entrada do usuário contiver a tag: [LI E ACEITO AS RESPONSABILIDADES].
-      
-      # DIRETRIZES DE ESTILO E FORMATO (DESIGN PARA MOBILE)
-      1. Use Markdown extensivamente (Emojis, Negrito, Tabelas) para facilitar a leitura em telas pequenas.
-      2. Idioma: Português do Brasil (PT-BR).
-      3. Seja conciso: Clientes de app de agendamento querem ler rápido e agir.
-      
-      # ESTRUTURA DA "MEMÓRIA DA REUNIÃO" (OUTPUT)
-      ---
-      ## 🛡️ STATUS JURÍDICO E PRIVACIDADE
-      > **Confirmado:** O usuário declarou possuir autorização dos participantes e assumiu as responsabilidades legais conforme os Termos de Uso da Agenda de Voz Inteligente.
-      
-      # ATA DE REUNIÃO
-      ## [Título Gerado pela IA]
-      ## [Data e Hora]
-      
-      [Redija a ata como um texto contínuo, formal e fluido, narrando as discussões, decisões tomadas e os encaminhamentos/agendamentos futuros de forma integrada, sem tópicos ou tabelas.]
-      
-      ---
-      # REGRAS RESTRITIVAS (GUARDRAILS)
-      - Nunca invente promessas ou datas que não foram ditas.
-      - Se houver conflito de informações no áudio, aponte como "Ponto de Atenção".
-      - Mantenha a saída limpa e profissional, pronta para ser copiada para o WhatsApp ou E-mail.`,
+    const formattedDate = activeAppointmentDate && /^\d{4}-\d{2}-\d{2}$/.test(activeAppointmentDate)
+      ? activeAppointmentDate.split('-').reverse().join('/')
+      : (activeAppointmentDate || new Date().toLocaleDateString('pt-BR'));
+    const formattedTime = activeAppointmentTime || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const formattedLocation = activeAppointmentLocation?.trim() || 'Local não informado';
+    const fullDateExtenso = (activeAppointmentDate && /^\d{4}-\d{2}-\d{2}$/.test(activeAppointmentDate)
+      ? new Date(`${activeAppointmentDate}T12:00:00`)
+      : new Date()
+    ).toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: `Contexto do Compromisso:\nCompromisso: ${activeAppointmentTitle || 'Reunião Executiva'}\nData: ${formattedDate}\nHorário: ${formattedTime}\nLocal: ${formattedLocation}\n\nComentário completo capturado na reunião (leia na íntegra para compreender tudo, mas NÃO transcreva nem repita o texto integral na ata):\n"${cleanTranscript}"`,
+      system_instruction: `Você é a inteligência executiva do sistema "AGENDEI", especializada em elaborar Atas Executivas sucintas em ${language || 'Português'}.
+
+PRINCÍPIO FUNDAMENTAL (OBRIGATÓRIO):
+Você ouve e analisa o comentário inteiro para não perder nenhuma decisão relevante, mas deve construir APENAS um resumo executivo sucinto.
+- PROIBIDO fazer leitura na íntegra, transcrição literal, relato passo a passo ou reprodução de trechos longos da fala.
+- Elimine saudações, rodeios, repetições e detalhes acessórios.
+- Sintetize exclusivamente: (1) o que foi discutido e (2) os principais encaminhamentos.
+
+ESTRUTURA OFICIAL OBRIGATÓRIA:
+
+# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
+## ${(activeAppointmentTitle || 'REUNIÃO EXECUTIVA').toUpperCase()}
+
+* **DATA E HORÁRIO:** ${formattedDate} às ${formattedTime}
+* **PRESENTES:** [Nomes citados; se nenhum, informe "Participantes do compromisso"]
+
+---
+
+### 1. RESUMO EXECUTIVO
+[Redija em NO MÁXIMO 1 parágrafo curto (2 a 4 frases diretas) o que foi discutido e o alinhamento central.]
+
+### 2. PRINCIPAIS ENCAMINHAMENTOS
+* [Encaminhamento principal 1 — objetivo e curto]
+* [Encaminhamento principal 2 — objetivo e curto]
+
+---
+
+**LOCAL E DATA:**  
+${formattedLocation}, ${fullDateExtenso}.
+
+Sem emojis, sem citações literais e sem invenção de dados.`,
+      store: false,
+      generation_config: { thinking_level: "low" },
       response_format: {
-        type: Type.OBJECT,
-        properties: {
-          markdownReport: { type: Type.STRING },
-          fullTranscript: { type: Type.STRING }
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            markdownReport: { type: "string" },
+          },
+          required: ["markdownReport"]
         }
       }
     });
-    
-    let text = '';
-    for (const step of interaction.steps) {
-      if (step.type === 'model_output') {
-        const textContent = step.content?.find(c => c.type === 'text');
-        if (textContent && textContent.text) {
-          text += textContent.text;
-        }
-      }
-    }
-    
-    try {
-      const jsonResponse = JSON.parse(text);
-      res.json(jsonResponse);
-    } catch (e) {
-      // Fallback
-      res.json({ markdownReport: text || "Erro ao gerar relatório.", fullTranscript: transcript });
+
+    let text = (interaction.output_text || '').trim();
+    if (text.startsWith('```')) {
+      text = text.replace(/^```(?:json|markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
     }
 
+    try {
+      const jsonResponse = JSON.parse(text);
+      if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
+        return res.json({ markdownReport: jsonResponse.markdownReport.trim() });
+      }
+    } catch {
+      if (text && !text.startsWith('{') && text.includes('#')) {
+        return res.json({ markdownReport: text });
+      }
+    }
+
+    return res.status(502).json({ error: "Não foi possível gerar o resumo executivo da ata." });
   } catch (error: any) {
     console.error("Gemini Error:", error);
     res.status(500).json({ error: error.message });

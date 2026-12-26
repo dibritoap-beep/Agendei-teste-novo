@@ -11,6 +11,7 @@ import {
   Home, Share2, X, Smartphone, Download, Check, HelpCircle, ArrowUpRight
 } from 'lucide-react';
 import { applyTheme, getSavedTheme } from '../utils/theme';
+import { getAppointmentStatusInfo } from '../utils/appointmentStatus';
 
 const RarbCodingLogo = () => (
   <div className="flex flex-col items-center opacity-100 transition-opacity pt-24 pb-24 w-full mt-auto">
@@ -522,9 +523,22 @@ const MirrorView: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 px-2 py-1">
                     <div className="flex items-center gap-2">
                       <span className="text-[9px] font-bold text-black/50 uppercase tracking-wider">Status:</span>
-                      <span className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded ${app.hasReport ? 'text-green-800 bg-green-600/20' : 'text-black/70 bg-black/5'}`}>
-                        {app.hasReport ? 'CONCLUÍDO' : 'PENDENTE'}
-                      </span>
+                      {(() => {
+                        const statusInfo = getAppointmentStatusInfo(app);
+                        return (
+                          <span
+                            className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded ${
+                              statusInfo.isReport
+                                ? 'text-green-800 bg-green-600/20'
+                                : statusInfo.isPast
+                                  ? 'text-slate-900 bg-slate-900/15'
+                                  : 'text-black/70 bg-black/5'
+                            }`}
+                          >
+                            {statusInfo.label}
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex items-center gap-2">
