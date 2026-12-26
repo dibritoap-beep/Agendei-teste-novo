@@ -254,6 +254,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     setMicError(null);
 
     try {
+      const closingTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
       const response = await fetch('/api/analyze-meeting', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -264,7 +265,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
           activeAppointmentTitle: activeAppointment?.title || 'Reunião Executiva',
           activeAppointmentDate: activeAppointment?.date || '',
           activeAppointmentTime: activeAppointment?.time || '',
-          activeAppointmentLocation: activeAppointment?.location || ''
+          activeAppointmentLocation: activeAppointment?.location || '',
+          closingTime
         }),
       });
 

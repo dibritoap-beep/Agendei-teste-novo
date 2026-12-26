@@ -172,14 +172,15 @@ export async function registerPushNotifications(deviceId?: string): Promise<{ su
       });
     }
 
-    try {
-      await fetch('/api/push-subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription, deviceId }),
-      });
-    } catch (errSub) {
-      console.warn('Registro no backend postergado:', errSub);
+    const subRes = await fetch('/api/push-subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription, deviceId }),
+    });
+
+    if (!subRes.ok) {
+      localStorage.removeItem('agendei_push_subscribed');
+      return { success: false, message: 'Não foi possível salvar a assinatura de avisos no servidor.' };
     }
 
     localStorage.setItem('agendei_push_subscribed', 'true');
@@ -188,6 +189,36 @@ export async function registerPushNotifications(deviceId?: string): Promise<{ su
     console.error('Erro ao registrar push notifications:', error);
     return { success: false, message: error.message || 'Erro ao registrar notificações' };
   }
+}
+
+export async function ensureServerPushSubscription(deviceId: string): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    !('Notification' in window) ||
+    Notification.permission !== 'granted'
+  ) {
+    localStorage.removeItem('agendei_push_subscribed');
+    return false;
+  }
+
+  try {
+    const statusRes = await fetch(`/api/push-status?deviceId=${encodeURIComponent(deviceId)}`);
+    if (statusRes.ok) {
+      const status = await statusRes.json();
+      if (status && status.subscriptions > 0) {
+        const localSub = await getActivePushSubscription();
+        if (localSub) {
+          localStorage.setItem('agendei_push_subscribed', 'true');
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Segue para tentativa de registro completo
+  }
+
+  const res = await registerPushNotifications(deviceId);
+  return res.success;
 }
 
 export interface ScheduledPushSyncItem {
@@ -234,8 +265,8 @@ export function buildAppointmentPushItems(
       });
     }
 
-    // 2. Lembretes antecipados configurados (24h, 2h, 1h antes)
-    const reminders = Array.isArray(app.reminders) ? app.reminders : [];
+    // 2. Lembretes antecipados configurados (24h, 2h, 1h antes — padrão: todos ativos)
+    const reminders = Array.isArray(app.reminders) ? app.reminders : [1440, 120, 60];
     for (const reminderMinutes of reminders) {
       if (![1440, 120, 60].includes(reminderMinutes)) continue;
       const targetTimestamp = appTimestamp - reminderMinutes * 60000;

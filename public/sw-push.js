@@ -28,9 +28,10 @@ self.addEventListener('push', (event) => {
     badge: '/icon-192.png',
     tag: uniqueTag,
     renotify: true,
+    silent: false,
     vibrate: isCall ? [600, 200, 600, 200, 600, 200, 1000] : [300, 150, 300],
     requireInteraction: true,
-    timestamp: typeof data.timestamp === 'number' ? data.timestamp : Date.now(),
+    timestamp: Date.now(),
     data: {
       url: data.url || (isCall ? `/?call=true&title=${encodeURIComponent(data.title)}` : '/'),
       callAlert: isCall,
@@ -117,8 +118,11 @@ self.addEventListener('message', (event) => {
       icon: '/icon-192.png',
       badge: '/icon-192.png',
       tag: tag || (isCall ? 'agendei-call-alert' : 'agendei-reminder'),
+      renotify: true,
+      silent: false,
       vibrate: isCall ? [600, 200, 600, 200, 600, 200, 1000] : [300, 150, 300],
       requireInteraction: true,
+      timestamp: Date.now(),
       data: {
         url: url || (isCall ? `/?call=true&title=${encodeURIComponent(title || '')}` : '/'),
         callAlert: isCall

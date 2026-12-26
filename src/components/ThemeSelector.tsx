@@ -1,5 +1,5 @@
 import React from 'react';
-import { Palette, Check, Sparkles, RotateCcw } from 'lucide-react';
+import { Palette, Check, RotateCcw } from 'lucide-react';
 import { THEMES, ThemeId, ThemeConfig } from '../utils/theme';
 
 interface ThemeSelectorProps {

@@ -96,12 +96,16 @@ window.addEventListener('unhandledrejection', (event) => {
   showFatalError("Falha Assíncrona", reasonStr);
 });
 // Direct mirror standalone redirect for executive phones
-const isStandalone = typeof window !== 'undefined' && (window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true);
-const savedMirrorId = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_standalone_mirror_id') : null;
-const isMirrorOnly = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_mirror_only_mode') === 'true' : false;
+try {
+  const isStandalone = typeof window !== 'undefined' && (window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true);
+  const savedMirrorId = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_standalone_mirror_id') : null;
+  const isMirrorOnly = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_mirror_only_mode') === 'true' : false;
 
-if (typeof window !== 'undefined' && window.location.pathname === '/' && savedMirrorId && isStandalone && isMirrorOnly && !window.location.search.includes('admin')) {
-  window.location.replace(`/mirror/${savedMirrorId}`);
+  if (typeof window !== 'undefined' && window.location.pathname === '/' && savedMirrorId && isStandalone && isMirrorOnly && !window.location.search.includes('admin')) {
+    window.location.replace(`/mirror/${savedMirrorId}`);
+  }
+} catch {
+  // Ignore storage restrictions in sandboxed environments
 }
 
 // Mounting
@@ -118,7 +122,7 @@ root.render(
     </ErrorBoundary>
   </React.StrictMode>
 );
-// Watchdog: If app doesn't mount in 5s, show recovery
+// Watchdog: If app doesn't mount in 6s, show recovery
 window.onload = () => {
   setTimeout(() => {
     if (rootElement.children.length === 0) {
@@ -127,14 +131,78 @@ window.onload = () => {
     }
   }, 6000);
 };
-// Service Worker Registration
-const updateSW = registerSW({
-  onNeedRefresh() {
-    if (confirm("Nova versão disponível do Agendei. Deseja atualizar agora?")) {
-      updateSW(true);
+// Auto-recover once if a stale cached module/chunk fails to load after an update
+const STALE_MODULE_RELOAD_KEY = 'agendei_stale_module_reload_once';
+const tryRecoverFromStaleModule = (message: string) => {
+  const lower = (message || '').toLowerCase();
+  const isStaleChunk =
+    lower.includes('failed to fetch dynamically imported module') ||
+    lower.includes('importing a module script failed') ||
+    lower.includes('chunkloaderror') ||
+    lower.includes('loading chunk');
+  if (!isStaleChunk) return false;
+  try {
+    if (!sessionStorage.getItem(STALE_MODULE_RELOAD_KEY)) {
+      sessionStorage.setItem(STALE_MODULE_RELOAD_KEY, '1');
+      const reloadPage = () => window.location.reload();
+      if (typeof caches !== 'undefined') {
+        caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n)))).finally(reloadPage);
+      } else {
+        reloadPage();
+      }
+      return true;
     }
-  },
-  onOfflineReady() {
-    console.log("App pronto para uso offline!");
-  },
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+};
+window.addEventListener('error', (event) => {
+  tryRecoverFromStaleModule(event.message || event.error?.message || '');
 });
+window.addEventListener('unhandledrejection', (event) => {
+  tryRecoverFromStaleModule(String(event.reason?.message || event.reason || ''));
+});
+// Service Worker Registration
+if (import.meta.env.DEV) {
+  // Remove stale VitePWA dev-sw.js and poisoned legacy caches so preview never loops or serves stale files
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then((registrations) => {
+      registrations.forEach((reg) => {
+        const scriptUrl = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+        if (scriptUrl.includes('dev-sw.js')) {
+          reg.unregister().catch(() => {});
+        } else if (scriptUrl.endsWith('/sw.js')) {
+          // Ensure previously cached /sw.js upgrades to the clean push-only version
+          reg.update().catch(() => {});
+        }
+      });
+    }).catch(() => {});
+  }
+  if (typeof caches !== 'undefined') {
+    caches.keys().then((names) =>
+      Promise.all(
+        names
+          .filter((n) => n.startsWith('agendei-cache-') || n.startsWith('workbox-precache-'))
+          .map((n) => caches.delete(n))
+      )
+    ).catch(() => {});
+  }
+} else {
+  const SW_REFRESH_RELOAD_KEY = 'agendei_sw_refresh_once';
+  const updateSW = registerSW({
+    onNeedRefresh() {
+      try {
+        if (!sessionStorage.getItem(SW_REFRESH_RELOAD_KEY)) {
+          sessionStorage.setItem(SW_REFRESH_RELOAD_KEY, '1');
+          updateSW(true);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    onOfflineReady() {
+      console.log("App pronto para uso offline!");
+    },
+  });
+}

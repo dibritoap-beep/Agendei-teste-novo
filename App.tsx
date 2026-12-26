@@ -4,14 +4,14 @@ import CalendarView from './components/CalendarView';
 import VoiceAssistant from './components/VoiceAssistant';
 import MeetingManager from './components/MeetingManager';
 import AdBanner from './components/AdBanner';
-import { format, addDays, isToday, isSameDay } from 'date-fns';
+import { format, isToday } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { jsPDF } from 'jspdf';
 import Markdown from 'react-markdown';
 import { db } from './src/lib/firebase';
-import { collection, addDoc, updateDoc, deleteDoc, doc, setDoc, serverTimestamp, onSnapshot, query, where } from 'firebase/firestore';
+import { updateDoc, deleteDoc, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { 
-  Globe, NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Target, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Flag, Palette, FileText, LifeBuoy, KeyRound, MessageCircle
+  NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Palette, FileText, LifeBuoy, KeyRound, MessageCircle
 } from 'lucide-react';
 import { getHolidayForDate, syncHolidaysWithAppointments } from './src/utils/holidays';
 import { 
@@ -20,10 +20,11 @@ import {
   sendTestPushNotification,
   parseAppointmentTimestamp,
   formatNormalizedTime,
-  getActivePushSubscription
+  ensureServerPushSubscription
 } from './src/utils/pushNotifications';
 import { ThemeId, getSavedTheme, applyTheme } from './src/utils/theme';
 import { ThemeSelector } from './src/components/ThemeSelector';
+import { RarbCodingLogo } from './src/components/RarbCodingLogo';
 import {
   getOrCreateDeviceId,
   getLicenseCache,
@@ -32,32 +33,14 @@ import {
   openSupportWhatsApp,
 } from './src/utils/rarbConnect';
 import { DayCardsFullscreenModal } from './src/components/DayCardsFullscreenModal';
-import { getAppointmentStatusInfo } from './src/utils/appointmentStatus';
+import { getAppointmentEndMs, getAppointmentStatusInfo } from './src/utils/appointmentStatus';
+import { formatMeetingMinutes } from './src/utils/minutesFormat';
+
+const DEFAULT_REMINDERS: number[] = [1440, 120, 60];
 
 const LANGUAGES = [
   { id: 'pt', label: 'BR', flag: '🇧🇷', name: 'Português', locale: ptBR },
 ];
-
-const RarbCodingLogo = () => (
-  <div className="flex flex-col items-center opacity-100 transition-opacity pb-8 mt-12 mb-4">
-    <div className="flex items-center space-x-3 group transform scale-75 origin-top">
-      <svg className="w-12 h-12 transition-transform duration-300 group-hover:scale-105" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <path d="M10 12 L10 88 L52 88 C72 88 84 74 84 50 C84 26 72 12 52 12 Z" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinejoin="round" />
-        <path d="M17 42 C12 42 12 49 8 50 C12 51 12 58 17 58" fill="none" stroke="#FFFFFF" strokeWidth="4" strokeLinecap="round" />
-        <path d="M30 64 L30 36 L54 36 C64 36 68 42 68 49 C68 56 61 60 52 60 L30 60" fill="none" stroke="#00F2FE" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M48 58 L72 90 L108 34" fill="none" stroke="#00F2FE" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
-        <polygon points="108,24 94,40 116,44" fill="#FFFFFF" />
-      </svg>
-      <div className="flex flex-col text-left">
-        <span className="text-[9px] text-white uppercase tracking-[0.3em] mb-0.5">Desenvolvido por</span>
-        <span className="text-xl font-extrabold tracking-wider font-mono text-white leading-none">
-          Rar<span className="text-[#00F2FE]">b</span><span className="relative inline-block border-b-2 border-[#00F2FE] pb-0.5">_CODING</span>
-        </span>
-        <span className="text-[8px] tracking-[0.25em] uppercase text-white font-mono font-bold mt-1">Software Development</span>
-      </div>
-    </div>
-  </div>
-);
 
 const App: React.FC = () => {
   const [appointments, setAppointments] = useState<Appointment[]>(() => {
@@ -66,12 +49,22 @@ const App: React.FC = () => {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          const loaded = parsed.map((app: Appointment) => ({
-            ...app,
-            reminders: Array.isArray(app.reminders) && app.reminders.length > 0
-              ? app.reminders.filter(r => [1440, 120, 60].includes(r))
-              : [1440]
-          }));
+          const loaded = parsed
+            .filter((app: any) => app && typeof app === 'object')
+            .map((app: Appointment, idx: number) => ({
+              ...app,
+              id: typeof app.id === 'string' && app.id ? app.id : `legacy_${idx}`,
+              title: typeof app.title === 'string' ? app.title : String(app.title ?? ''),
+              date: typeof app.date === 'string' ? app.date : String(app.date ?? ''),
+              time: typeof app.time === 'string' ? app.time : String(app.time ?? '00:00'),
+              duration: Number.isFinite(Number(app.duration)) ? Number(app.duration) : 30,
+              description: typeof app.description === 'string' ? app.description : (app.description != null ? String(app.description) : ''),
+              location: typeof app.location === 'string' ? app.location : (app.location != null ? String(app.location) : ''),
+              category: typeof app.category === 'string' ? app.category : 'Geral',
+              reminders: Array.isArray(app.reminders)
+                ? app.reminders.filter(r => [1440, 120, 60].includes(r))
+                : [...DEFAULT_REMINDERS]
+            }));
           return syncHolidaysWithAppointments(loaded);
         }
       }
@@ -103,16 +96,51 @@ const App: React.FC = () => {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
   const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
-  const [manualForm, setManualForm] = useState<{title: string, date: string, time: string, duration: number, description: string, reminders: number[], callAlert: boolean, location: string, category: string}>({ title: '', date: format(selectedDate, 'yyyy-MM-dd'), time: '09:00', duration: 30, description: '', reminders: [1440], callAlert: false, location: '', category: 'Geral' });
+  const [manualForm, setManualForm] = useState<{title: string, date: string, time: string, duration: number, description: string, reminders: number[], callAlert: boolean, location: string, category: string}>({ title: '', date: format(selectedDate, 'yyyy-MM-dd'), time: '09:00', duration: 30, description: '', reminders: [...DEFAULT_REMINDERS], callAlert: false, location: '', category: 'Geral' });
   const [deleteConfirmation, setDeleteConfirmation] = useState<{type: 'appointment' | 'report' | 'all_data' | 'mirror', id: string} | null>(null);
   const [isPro, setIsPro] = useState(false); // Simulando estado de usuário free/pro
   const [recordingTimer, setRecordingTimer] = useState<{id: string, time: number, isRecording: boolean} | null>(null);
   const [activeTab, setActiveTab] = useState('home');
   const [mirrorId, setMirrorId] = useState<string | null>(() => {
-    return localStorage.getItem('agendavoz_mirror_id');
+    try {
+      return localStorage.getItem('agendavoz_mirror_id');
+    } catch {
+      return null;
+    }
   });
   const [isMirrorModalOpen, setIsMirrorModalOpen] = useState(false);
   const [isCalendarDayOpen, setIsCalendarDayOpen] = useState(false);
+  const [statusNow, setStatusNow] = useState<Date>(() => new Date());
+
+  // Atualiza automaticamente o status e a cor do cartão assim que o horário chega
+  useEffect(() => {
+    const refreshNow = () => setStatusNow(new Date());
+
+    let nextDelay = 30000;
+    try {
+      const nowMs = statusNow instanceof Date && !Number.isNaN(statusNow.getTime()) ? statusNow.getTime() : Date.now();
+      for (const app of appointments) {
+        if (!app || typeof app.id !== 'string' || app.id.startsWith('feriado_') || app.category === 'Feriado') continue;
+        const endMs = getAppointmentEndMs(app);
+        if (endMs === null) continue;
+        const diff = endMs - nowMs;
+        if (diff > 0 && diff < nextDelay) {
+          nextDelay = diff;
+        }
+      }
+    } catch (e) {
+      console.error('Erro ao agendar atualização de status:', e);
+    }
+
+    const timerId = window.setTimeout(refreshNow, Math.max(1000, nextDelay + 50));
+    window.addEventListener('focus', refreshNow);
+    document.addEventListener('visibilitychange', refreshNow);
+    return () => {
+      window.clearTimeout(timerId);
+      window.removeEventListener('focus', refreshNow);
+      document.removeEventListener('visibilitychange', refreshNow);
+    };
+  }, [appointments, statusNow]);
 
   // Auto-sync appointments to Firestore if mirroring is active
   useEffect(() => {
@@ -242,7 +270,11 @@ const App: React.FC = () => {
   }, [currentTheme]);
   const agendaListRef = useRef<HTMLDivElement>(null);
   const [isPushSubscribed, setIsPushSubscribed] = useState<boolean>(() => {
-    return localStorage.getItem('agendei_push_subscribed') === 'true';
+    try {
+      return localStorage.getItem('agendei_push_subscribed') === 'true';
+    } catch {
+      return false;
+    }
   });
 
   // Painel RARB Coding — Identificação, Licença e Suporte
@@ -382,15 +414,19 @@ const App: React.FC = () => {
     const ensurePushReady = async () => {
       if (typeof window === 'undefined' || !('Notification' in window)) return;
       if (Notification.permission === 'granted') {
-        const res = await registerPushNotifications(rarbDeviceId);
-        if (!cancelled && res.success) {
-          setIsPushSubscribed(true);
+        const ok = await ensureServerPushSubscription(rarbDeviceId);
+        if (!cancelled) {
+          setIsPushSubscribed(ok);
           await syncPushSchedule(appointmentsRef.current, rarbDeviceId);
         }
       } else {
-        const activeSub = await getActivePushSubscription();
+        try {
+          localStorage.removeItem('agendei_push_subscribed');
+        } catch {
+          // ignore storage errors
+        }
         if (!cancelled) {
-          setIsPushSubscribed(!!activeSub);
+          setIsPushSubscribed(false);
         }
       }
     };
@@ -418,9 +454,10 @@ const App: React.FC = () => {
     const res = await registerPushNotifications(rarbDeviceId);
     if (res.success) {
       setIsPushSubscribed(true);
-      await syncPushSchedule(appointments, rarbDeviceId);
+      await syncPushSchedule(appointmentsRef.current, rarbDeviceId);
       alert('Notificações no topo do celular ativadas com sucesso!');
     } else {
+      setIsPushSubscribed(false);
       alert(res.message || 'Não foi possível ativar as notificações.');
     }
   };
@@ -447,7 +484,12 @@ const App: React.FC = () => {
   useEffect(() => {
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone;
-    const hasDismissed = localStorage.getItem('agendavoz_install_dismissed');
+    let hasDismissed: string | null = null;
+    try {
+      hasDismissed = localStorage.getItem('agendavoz_install_dismissed');
+    } catch {
+      // ignore storage errors
+    }
 
     if (isMobile && !isStandalone && !hasDismissed) {
       const timer = setTimeout(() => {
@@ -545,11 +587,19 @@ const App: React.FC = () => {
   }, [incomingCall]);
 
   useEffect(() => {
-    localStorage.setItem('agendavoz_appointments', JSON.stringify(appointments));
+    try {
+      localStorage.setItem('agendavoz_appointments', JSON.stringify(appointments));
+    } catch {
+      // ignore storage errors
+    }
   }, [appointments]);
 
   useEffect(() => {
-    localStorage.setItem('agendavoz_reports', JSON.stringify(reports));
+    try {
+      localStorage.setItem('agendavoz_reports', JSON.stringify(reports));
+    } catch {
+      // ignore storage errors
+    }
   }, [reports]);
 
   // Request notification permission and check for reminders
@@ -622,7 +672,7 @@ const App: React.FC = () => {
         const diffMinutes = Math.round((appTs - now.getTime()) / 60000);
         const reminderOffsets = Array.isArray(app.reminders)
           ? app.reminders.filter((m) => [1440, 120, 60].includes(m))
-          : [];
+          : DEFAULT_REMINDERS;
 
         // Se o evento já passou (mais de 10 min atrás), garante que está marcado como notificado e não dispara
         if (diffMinutes < -10) {
@@ -736,13 +786,15 @@ const App: React.FC = () => {
       hasReport: false,
       title: appData.title.toUpperCase(),
       description: appData.description?.toUpperCase() || '',
-      reminders: Array.isArray(appData.reminders) && appData.reminders.length > 0 
+      reminders: Array.isArray(appData.reminders)
         ? appData.reminders.filter(r => [1440, 120, 60].includes(r))
-        : [1440],
+        : [...DEFAULT_REMINDERS],
       callAlert: appData.callAlert || false
     };
     
-    setAppointments(prev => [...prev, newApp]);
+    const nextAppointments = [...appointmentsRef.current, newApp];
+    appointmentsRef.current = nextAppointments;
+    setAppointments(nextAppointments);
     
     // Sync to Firestore if mirroring is active
     if (mirrorId) {
@@ -769,22 +821,30 @@ const App: React.FC = () => {
       setSelectedDate(new Date(appData.date + 'T12:00:00')); // Use T12:00:00 to avoid timezone shifts
     }
 
-    // Garante assinatura Push ativa ao criar compromisso (gesto do usuário no celular)
+    // Garante assinatura Push ativa e sincroniza imediatamente o compromisso no servidor (gesto do usuário)
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
       registerPushNotifications(rarbDeviceId).then((res) => {
-        if (res.success) setIsPushSubscribed(true);
+        if (res.success) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
       }).catch(() => {});
     }
   };
 
   const handleUpdateAppointment = (id: string, appData: Partial<Appointment>) => {
-    setAppointments(prev => prev.map(app => 
+    const nextAppointments = appointmentsRef.current.map(app => 
       app.id === id ? { ...app, ...appData, title: appData.title?.toUpperCase() || app.title } : app
-    ));
+    );
+    appointmentsRef.current = nextAppointments;
+    setAppointments(nextAppointments);
 
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
       registerPushNotifications(rarbDeviceId).then((res) => {
-        if (res.success) setIsPushSubscribed(true);
+        if (res.success) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
       }).catch(() => {});
     }
 
@@ -865,9 +925,9 @@ const App: React.FC = () => {
       time: app.time,
       duration: app.duration,
       description: app.description || '',
-      reminders: Array.isArray(app.reminders) && app.reminders.length > 0 
+      reminders: Array.isArray(app.reminders)
         ? app.reminders.filter(r => [1440, 120, 60].includes(r))
-        : [1440],
+        : [...DEFAULT_REMINDERS],
       callAlert: app.callAlert || false,
       location: app.location || '',
       category: app.category || 'Geral'
@@ -883,7 +943,7 @@ const App: React.FC = () => {
       time: '09:00', 
       duration: 30, 
       description: '', 
-      reminders: [1440], 
+      reminders: [...DEFAULT_REMINDERS], 
       callAlert: false, 
       location: '', 
       category: 'Geral' 
@@ -943,12 +1003,21 @@ const App: React.FC = () => {
     setActiveAppointmentId(null);
   };
 
+  const getFormattedReportText = (report: MeetingReport) => {
+    const app = appointments.find(a => a.id === report.appointmentId);
+    return formatMeetingMinutes(report.markdownReport, {
+      date: app?.date,
+      timestamp: report.timestamp,
+    });
+  };
+
   const handleShareReport = async (report: MeetingReport) => {
     const appTitle = appointments.find(a => a.id === report.appointmentId)?.title || 'REUNIÃO';
+    const formattedBody = getFormattedReportText(report);
     const text = `📌 *MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO*
 📋 *${appTitle.toUpperCase()}*
 
-${report.markdownReport}
+${formattedBody}
 
 _Enviado via AGENDEI_`.trim();
 
@@ -1032,37 +1101,6 @@ _Enviado via AGENDEI_`.trim();
     }
   };
 
-  const shareAllAgenda = () => {
-    const sortedApps = [...appointments].filter(a => !a.hasReport && !a.id.startsWith('feriado_') && a.category !== 'Feriado').sort((a,b) => new Date(`${a.date}T${a.time}`).getTime() - new Date(`${b.date}T${b.time}`).getTime());
-    if (sortedApps.length === 0) {
-      alert("Não há compromissos agendados.");
-      return;
-    }
-    
-    let text = `Relação de Compromissos\n\n`;
-    
-    // Group by date
-    const grouped = sortedApps.reduce((acc, curr) => {
-      if (!acc[curr.date]) acc[curr.date] = [];
-      acc[curr.date].push(curr);
-      return acc;
-    }, {} as Record<string, Appointment[]>);
-    
-    for (const [date, apps] of Object.entries(grouped)) {
-       text += `\n📅 ${date}:\n` + (apps as Appointment[]).map(a => `   - ${a.time}: ${a.title}`).join('\n') + `\n`;
-    }
-    
-    if (navigator.share) {
-      navigator.share({
-        title: `Relação de Compromissos`,
-        text: text,
-      }).catch(console.error);
-    } else {
-      navigator.clipboard.writeText(text).catch(e => console.error("Clipboard error:", e));
-      alert('Relação copiada!');
-    }
-  };
-
   const sanitizeTextForPdf = (str: string) => {
     return str
       .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}\u{1F900}-\u{1F9FF}\u{1F018}-\u{1F0F5}\u{1F200}-\u{1F270}\u{2300}-\u{23FF}\u{2B50}\u{200D}]/gu, '')
@@ -1114,8 +1152,9 @@ _Enviado via AGENDEI_`.trim();
     doc.line(margin, yPos, pageWidth - margin, yPos);
     yPos += 8;
 
-    // Processamento linha a linha do relatório Markdown
-    const rawLines = report.markdownReport.split('\n');
+    // Processamento linha a linha do relatório Markdown no formato oficial
+    const formattedReport = getFormattedReportText(report);
+    const rawLines = formattedReport.split('\n');
     let skippedMainHeader = false;
     let skippedSubHeader = false;
 
@@ -1228,9 +1267,10 @@ _Enviado via AGENDEI_`.trim();
     const app = appointments.find(a => a.id === report.appointmentId);
     const appTitle = (app?.title || 'REUNIÃO').toUpperCase();
 
-    // Converte Markdown para HTML limpo compatível com Microsoft Word
+    // Converte Markdown no formato oficial para HTML limpo compatível com Microsoft Word
     let bodyHtml = '';
-    const rawLines = report.markdownReport.split('\n');
+    const formattedReport = getFormattedReportText(report);
+    const rawLines = formattedReport.split('\n');
     let insideList = false;
     let skippedMainHeader = false;
     let skippedSubHeader = false;
@@ -1388,23 +1428,6 @@ _Enviado via AGENDEI_`.trim();
     return selectedDayAppointments.filter(app => !app.id.startsWith('feriado_') && app.category !== 'Feriado');
   }, [selectedDayAppointments]);
 
-  const dateStripRef = useRef<HTMLDivElement>(null);
-
-  // Generates 31 days (-15 to +15) around selectedDate for smooth horizontal day browsing
-  const dateStrip = useMemo(() => {
-    const days: Date[] = [];
-    for (let i = -15; i <= 15; i++) {
-      days.push(addDays(selectedDate, i));
-    }
-    return days;
-  }, [selectedDate]);
-
-  const scrollDateStrip = (direction: 'left' | 'right') => {
-    if (dateStripRef.current) {
-      dateStripRef.current.scrollBy({ left: direction === 'left' ? -220 : 220, behavior: 'smooth' });
-    }
-  };
-
   const parseLocalDateStr = (dateStr: string): Date => {
     const [y, m, d] = dateStr.split('-').map(Number);
     return new Date(y, (m || 1) - 1, d || 1);
@@ -1476,7 +1499,7 @@ _Enviado via AGENDEI_`.trim();
       return null;
     }
     const isReport = app.hasReport;
-    const statusInfo = getAppointmentStatusInfo(app, recordingTimer);
+    const statusInfo = getAppointmentStatusInfo(app, recordingTimer, statusNow);
     return (
       <div key={app.id} 
         onClick={() => isReport ? setSelectedReport(reports.find(r => r.appointmentId === app.id) || null) : setActiveAppointmentId(app.id)}
@@ -1502,13 +1525,13 @@ _Enviado via AGENDEI_`.trim();
             <div className="flex items-center gap-2">
               <span className="text-[9px] font-black text-white/40 uppercase tracking-wider">Status:</span>
               {statusInfo.key === 'recording' ? (
-                <span className="text-[9px] font-black text-[#EF5350] uppercase bg-[#EF5350]/10 px-1.5 py-0.5 rounded animate-pulse">{statusInfo.label}</span>
-              ) : statusInfo.isReport ? (
-                <span className="text-[9px] font-black text-[#FDD835] uppercase bg-[#FDD835]/10 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
-              ) : statusInfo.isPast ? (
-                <span className="text-[9px] font-black text-emerald-300 uppercase bg-emerald-500/20 border border-emerald-400/30 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
+                <span className="text-[9px] font-black text-[#EF5350] uppercase bg-[#EF5350]/15 border border-[#EF5350]/40 px-1.5 py-0.5 rounded animate-pulse">{statusInfo.label}</span>
+              ) : statusInfo.key === 'past_documented' || statusInfo.key === 'future_documented' ? (
+                <span className="text-[9px] font-black text-[#FDD835] uppercase bg-[#FDD835]/20 border border-[#FDD835]/40 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
+              ) : statusInfo.key === 'past_closed' ? (
+                <span className="text-[9px] font-black text-red-300 uppercase bg-red-500/20 border border-red-400/40 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
               ) : (
-                <span className="text-[9px] font-black text-white/85 uppercase bg-white/10 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
+                <span className="text-[9px] font-black text-emerald-300 uppercase bg-emerald-500/20 border border-emerald-400/40 px-1.5 py-0.5 rounded">{statusInfo.label}</span>
               )}
             </div>
 
@@ -1522,12 +1545,16 @@ _Enviado via AGENDEI_`.trim();
               <span className="text-[9px] font-black text-white/80 uppercase">{app.location || 'Não Definido'}</span>
             </div>
 
-            {app.description && (
-              <div className="flex items-start gap-2 sm:col-span-2">
-                <span className="text-[9px] font-black text-white/40 uppercase tracking-wider whitespace-nowrap">Assuntos:</span>
-                <span className="text-[9px] font-black text-white/60 uppercase line-clamp-1">{app.description}</span>
-              </div>
-            )}
+            <div className="flex items-start gap-2 sm:col-span-2">
+              <span className="text-[9px] font-black text-white/40 uppercase tracking-wider whitespace-nowrap">Assuntos:</span>
+              <span className="text-[9px] font-black text-white/60 uppercase break-words whitespace-normal">
+                {typeof app.description === 'string' && app.description.trim()
+                  ? app.description
+                  : app.description != null && String(app.description).trim()
+                    ? String(app.description)
+                    : 'Sem assunto informado'}
+              </span>
+            </div>
           </div>
 
           <div className="flex items-center justify-between mt-1 pt-3 border-t border-white/5">
@@ -1539,9 +1566,9 @@ _Enviado via AGENDEI_`.trim();
               )}
             </div>
             <div className="flex items-center gap-1.5">
-              <button onClick={(e) => handleShareAppointment(e, app)} title="Compartilhar" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-blue-300 hover:text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Share2 size={13}/></button>
-              <button onClick={(e) => openEditModal(e, app)} className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Edit2 size={13}/></button>
-              <button onClick={(e) => handleDeleteAppointment(e, app.id)} className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-[#EF5350] hover:bg-[#EF5350]/20 transition-all shadow-sm"><Trash2 size={13}/></button>
+              <button type="button" onClick={(e) => handleShareAppointment(e, app)} title="Compartilhar" aria-label="Compartilhar compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-blue-300 hover:text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Share2 size={13}/></button>
+              <button type="button" onClick={(e) => openEditModal(e, app)} title="Editar" aria-label="Editar compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Edit2 size={13}/></button>
+              <button type="button" onClick={(e) => handleDeleteAppointment(e, app.id)} title="Excluir" aria-label="Excluir compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-[#EF5350] hover:bg-[#EF5350]/20 transition-all shadow-sm"><Trash2 size={13}/></button>
               <ChevronRight size={14} className="text-white/20 group-hover:text-[#FDD835] ml-1 transition-colors" />
             </div>
           </div>
@@ -1854,32 +1881,78 @@ _Enviado via AGENDEI_`.trim();
       ) : activeTab === 'agenda' ? (
         <main className="flex-1 flex flex-col pt-8 pb-20 px-2 animate-in fade-in duration-500">
            <div ref={agendaListRef} className="bg-[#0A1931] p-4 sm:p-6 -mx-2 sm:-mx-4 rounded-[2.5rem]">
-             <div className="flex items-center justify-between mb-6">
-               <div className="flex items-center gap-3">
-                  <CalendarIcon size={24} className="text-[#FDD835]" />
-                  <div className="flex flex-col">
-                    <h2 className="text-xl font-black text-white uppercase tracking-widest leading-none">Compromissos do Dia</h2>
-                    <span className="text-[11.5px] font-black text-[#FDD835] uppercase tracking-wider mt-1.5">
-                      {format(selectedDate, 'dd/MM/yyyy')}
-                    </span>
-                  </div>
-               </div>
-               {(selectedDayRegularAppointments.length > 0 || selectedDayHoliday) && (
-                 <div className="flex items-center gap-2" data-exclude-download="true">
-                   <button onClick={() => setIsMirrorModalOpen(true)} className="w-10 h-10 bg-[#1A2B4C] border border-[#FDD835]/30 rounded-xl flex items-center justify-center text-[#FDD835] hover:bg-[#FDD835] hover:text-black shadow-sm transition-all flex-shrink-0" title="Espelhamento Executivo">
-                     <Monitor size={16} />
-                   </button>
-                    <button onClick={syncAllToFirestore} className="w-10 h-10 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center text-blue-400 hover:text-white hover:bg-[#233559] shadow-sm transition-all flex-shrink-0" title="Sincronizar com a Base">
-                      <RefreshCw size={16} />
-                    </button>
-                    <button onClick={downloadDayAgendaJpeg} className="w-10 h-10 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center text-blue-300 hover:text-white hover:bg-[#233559] shadow-sm transition-all flex-shrink-0" title="Baixar Agenda em Imagem">
-                     <Download size={16} />
-                   </button>
-                   <button onClick={shareDayAgenda} className="w-10 h-10 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center text-blue-300 hover:text-white hover:bg-[#233559] shadow-sm transition-all flex-shrink-0" title="Compartilhar Agenda do Dia">
-                     <Share2 size={16} />
-                   </button>
+             <div className="flex flex-col gap-3 mb-5">
+               <div className="flex items-center gap-2.5 min-w-0">
+                 <CalendarIcon size={22} className="text-[#FDD835] flex-shrink-0" />
+                 <div className="flex flex-col min-w-0">
+                   <h2 className="text-base sm:text-xl font-black text-white uppercase tracking-wider leading-tight break-words">
+                     Compromissos do Dia
+                   </h2>
+                   <span className="text-[11px] font-black text-[#FDD835] uppercase tracking-wider mt-0.5">
+                     {format(selectedDate, 'dd/MM/yyyy')}
+                   </span>
                  </div>
-               )}
+               </div>
+
+               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full" data-exclude-download="true">
+                 <button
+                   type="button"
+                   disabled
+                   aria-disabled="true"
+                   data-testid="mirror-dev-button"
+                   className="min-w-0 px-2.5 py-2 bg-[#1A2B4C]/70 border border-[#FDD835]/30 rounded-xl flex items-center justify-center gap-2 text-[#FDD835]/70 shadow-sm opacity-75 cursor-not-allowed"
+                   title="Espelhamento de tela (em desenvolvimento)"
+                 >
+                   <Monitor size={15} className="flex-shrink-0" />
+                   <div className="flex flex-col items-start min-w-0 text-left leading-tight">
+                     <span className="text-[10px] font-black uppercase tracking-wide truncate w-full">
+                       Espelhamento
+                     </span>
+                     <span className="text-[8.5px] font-bold uppercase tracking-wider text-[#FDD835]/90">
+                       Em desenvolvimento
+                     </span>
+                   </div>
+                 </button>
+
+                 <button
+                   type="button"
+                   onClick={syncAllToFirestore}
+                   className="min-w-0 px-2.5 py-2 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center gap-2 text-blue-400 hover:text-white hover:bg-[#233559] shadow-sm transition-all active:scale-95"
+                   title="Sincronizar com a Base"
+                   aria-label="Sincronizar agenda"
+                 >
+                   <RefreshCw size={15} className="flex-shrink-0" />
+                   <span className="text-[10px] font-black uppercase tracking-wide truncate">
+                     Sincronizar
+                   </span>
+                 </button>
+
+                 <button
+                   type="button"
+                   onClick={downloadDayAgendaJpeg}
+                   className="min-w-0 px-2.5 py-2 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center gap-2 text-blue-300 hover:text-white hover:bg-[#233559] shadow-sm transition-all active:scale-95"
+                   title="Baixar todos os compromissos do dia"
+                   aria-label="Baixar todos os compromissos"
+                 >
+                   <Download size={15} className="flex-shrink-0" />
+                   <span className="text-[10px] font-black uppercase tracking-wide truncate">
+                     Baixar Todos
+                   </span>
+                 </button>
+
+                 <button
+                   type="button"
+                   onClick={shareDayAgenda}
+                   className="min-w-0 px-2.5 py-2 bg-[#1A2B4C] border border-[#233559] rounded-xl flex items-center justify-center gap-2 text-blue-300 hover:text-white hover:bg-[#233559] shadow-sm transition-all active:scale-95"
+                   title="Compartilhar compromissos do dia"
+                   aria-label="Compartilhar compromissos do dia"
+                 >
+                   <Share2 size={15} className="flex-shrink-0" />
+                   <span className="text-[10px] font-black uppercase tracking-wide truncate">
+                     Compartilhar
+                   </span>
+                 </button>
+               </div>
              </div>
              
              {/* Barra de Navegação e Rolagem Temporal (Para frente e para trás) */}
@@ -1995,30 +2068,35 @@ _Enviado via AGENDEI_`.trim();
                   <div className="flex flex-col">
                     {selectedDayRegularAppointments.map((app, index, arr) => {
                       const isReport = app.hasReport;
-                      const statusInfo = getAppointmentStatusInfo(app, recordingTimer);
+                      const statusInfo = getAppointmentStatusInfo(app, recordingTimer, statusNow);
                      return (
                      <div key={app.id} 
                          onClick={() => isReport ? setSelectedReport(reports.find(r => r.appointmentId === app.id) || null) : setActiveAppointmentId(app.id)}
                          className={`p-5 sm:p-6 cursor-pointer hover:bg-[#1A2B4C]/40 transition-colors ${index !== arr.length - 1 ? 'border-b border-white/5' : ''}`}>
                          
                          <div className="space-y-4">
-                             <div className="flex items-start justify-between">
+                             <div className="flex items-start justify-between gap-2">
                                <h4 className="text-[16px] sm:text-[18px] font-black text-white uppercase tracking-tight leading-tight">
                                  · {app.time} - {app.title} ({app.duration} min)
                                </h4>
+                               {app.reminders && app.reminders.length > 0 && (
+                                 <div className="flex items-center gap-1 text-[#FDD835] flex-shrink-0 ml-2" title="Lembretes ativados!">
+                                   <Bell size={14} className="animate-pulse" />
+                                 </div>
+                               )}
                              </div>
                              
                              <div className="grid grid-cols-1 gap-2.5">
                                <div className="flex items-center gap-3">
                                  <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Status:</span>
-                                 <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded ${
+                                 <span className={`text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 rounded border ${
                                     statusInfo.key === 'recording'
-                                      ? 'bg-[#EF5350]/10 text-[#EF5350] animate-pulse'
-                                      : statusInfo.isReport
-                                        ? 'bg-[#FDD835]/20 text-[#FDD835]'
-                                        : statusInfo.isPast
-                                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                                          : 'bg-white/10 text-white/85'
+                                      ? 'bg-[#EF5350]/15 text-[#EF5350] border-[#EF5350]/40 animate-pulse'
+                                      : statusInfo.key === 'past_documented' || statusInfo.key === 'future_documented'
+                                        ? 'bg-[#FDD835]/20 text-[#FDD835] border-[#FDD835]/40'
+                                        : statusInfo.key === 'past_closed'
+                                          ? 'bg-red-500/20 text-red-300 border-red-400/40'
+                                          : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
                                  }`}>
                                     {statusInfo.label}
                                  </span>
@@ -2031,17 +2109,35 @@ _Enviado via AGENDEI_`.trim();
                                
                                <div className="flex items-center gap-3">
                                  <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px]">Local:</span>
-                                 <span className="text-[10.5px] font-black text-white/80 uppercase tracking-wide">{app.location || 'Não Definido'}</span>
+                                 <span className="text-[10px] font-black text-white/80 uppercase tracking-wide">{app.location || 'Não Definido'}</span>
                                </div>
 
-                               {app.description && (
-                                 <div className="flex items-start gap-3 mt-1">
-                                   <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px] mt-0.5">Assuntos:</span>
-                                   <p className="text-[10.5px] text-white/60 font-medium uppercase leading-relaxed">
-                                     {app.description}
-                                   </p>
-                                 </div>
-                               )}
+                               <div className="flex items-start gap-3 mt-1">
+                                 <span className="text-[10.5px] font-black text-white/30 uppercase tracking-[0.1em] min-w-[70px] mt-0.5">Assuntos:</span>
+                                 <p className="text-[10.5px] text-white/60 font-medium uppercase leading-relaxed break-words whitespace-normal">
+                                   {typeof app.description === 'string' && app.description.trim()
+                                     ? app.description
+                                     : app.description != null && String(app.description).trim()
+                                       ? String(app.description)
+                                       : 'Sem assunto informado'}
+                                 </p>
+                               </div>
+                             </div>
+
+                             <div className="flex items-center justify-between pt-3 border-t border-white/5">
+                               <div className="flex items-center gap-2">
+                                 {app.potentialConflict && (
+                                   <span className="text-[9px] text-[#EF5350] font-black uppercase flex items-center gap-1">
+                                     <Info size={11} /> Conflito
+                                   </span>
+                                 )}
+                               </div>
+                               <div className="flex items-center gap-1.5">
+                                 <button type="button" onClick={(e) => handleShareAppointment(e, app)} title="Compartilhar" aria-label="Compartilhar compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-blue-300 hover:text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Share2 size={13}/></button>
+                                 <button type="button" onClick={(e) => openEditModal(e, app)} title="Editar" aria-label="Editar compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-white hover:bg-[#1A2B4C] transition-all shadow-sm"><Edit2 size={13}/></button>
+                                 <button type="button" onClick={(e) => handleDeleteAppointment(e, app.id)} title="Excluir" aria-label="Excluir compromisso" className="p-2 bg-[#0A1526] border border-[#233559] rounded-lg text-[#EF5350] hover:bg-[#EF5350]/20 transition-all shadow-sm"><Trash2 size={13}/></button>
+                                 <ChevronRight size={14} className="text-white/20 ml-1" />
+                               </div>
                              </div>
                          </div>
                      </div>
@@ -2450,14 +2546,14 @@ _Enviado via AGENDEI_`.trim();
                     <Bell size={11} /> Antecedência dos Avisos (Push e Ligação)
                   </label>
                   <span className="text-[8px] text-[#FDD835] font-black tracking-wider uppercase bg-[#FDD835]/15 px-2 py-0.5 rounded border border-[#FDD835]/30">
-                    24h Pré-Programado
+                    24h, 2h e 1h Pré-Programados
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   {[
                     { value: 1440, label: '24 HORAS', badge: 'PADRÃO' },
-                    { value: 120, label: '2 HORAS', badge: 'OPÇÃO' },
-                    { value: 60, label: '1 HORA', badge: 'OPÇÃO' }
+                    { value: 120, label: '2 HORAS', badge: 'PADRÃO' },
+                    { value: 60, label: '1 HORA', badge: 'PADRÃO' }
                   ].map(opt => {
                     const isActive = (manualForm.reminders || []).includes(opt.value);
                     return (
@@ -2616,14 +2712,14 @@ _Enviado via AGENDEI_`.trim();
 
                 <div className="space-y-6">
                   <div className="bg-[#1A2B4C] p-5 sm:p-8 rounded-[2rem] sm:rounded-[2.5rem] border-2 border-[#FDD835]/20 text-[13px] sm:text-[15px] text-blue-100 leading-relaxed shadow-inner markdown-body">
-                    <Markdown>{selectedReport.markdownReport}</Markdown>
+                    <Markdown>{getFormattedReportText(selectedReport)}</Markdown>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
                    <button 
                      onClick={() => {
-                       navigator.clipboard.writeText(selectedReport.markdownReport).catch(e => console.error("Clipboard error:", e));
+                       navigator.clipboard.writeText(getFormattedReportText(selectedReport)).catch(e => console.error("Clipboard error:", e));
                        alert('Memória do registro executivo copiada com sucesso!');
                      }} 
                      className="py-3.5 sm:py-4 px-3 bg-[#1A2B4C] rounded-2xl text-[10px] font-black uppercase text-white border border-[#233559] hover:bg-[#233559] transition-all flex items-center justify-center gap-1.5 active:scale-95 shadow-sm"
@@ -2783,6 +2879,7 @@ _Enviado via AGENDEI_`.trim();
           selectedDayHoliday={selectedDayHoliday}
           selectedLanguage={selectedLang}
           recordingTimer={recordingTimer}
+          now={statusNow}
           onClose={() => setIsCalendarDayOpen(false)}
           onSelectDate={(d) => setSelectedDate(d)}
           onOpenAppointment={(app) => {
@@ -2792,6 +2889,9 @@ _Enviado via AGENDEI_`.trim();
               setActiveAppointmentId(app.id);
             }
           }}
+          onShareAppointment={handleShareAppointment}
+          onEditAppointment={openEditModal}
+          onDeleteAppointment={handleDeleteAppointment}
           onCreateNew={openCreateModal}
         />
       )}

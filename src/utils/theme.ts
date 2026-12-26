@@ -87,9 +87,13 @@ const THEME_STORAGE_KEY = 'agendei_color_theme';
 
 export function getSavedTheme(): ThemeId {
   if (typeof window === 'undefined') return 'original';
-  const saved = localStorage.getItem(THEME_STORAGE_KEY) as ThemeId | null;
-  if (saved && THEMES.some(t => t.id === saved)) {
-    return saved;
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY) as ThemeId | null;
+    if (saved && THEMES.some(t => t.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
   }
   return 'original';
 }

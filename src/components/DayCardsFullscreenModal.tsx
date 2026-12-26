@@ -14,7 +14,10 @@ import {
   Info,
   Plus,
   MapPin,
-  Tag
+  Tag,
+  Share2,
+  Edit2,
+  Trash2
 } from 'lucide-react';
 import { Appointment } from '../types';
 import { NationalHoliday } from '../utils/holidays';
@@ -27,9 +30,13 @@ interface DayCardsFullscreenModalProps {
   selectedDayHoliday: NationalHoliday | null;
   selectedLanguage: { id: string; label: string; name: string; locale: any };
   recordingTimer: { id: string; time: number; isRecording: boolean } | null;
+  now?: Date;
   onClose: () => void;
   onSelectDate: (date: Date) => void;
   onOpenAppointment: (app: Appointment) => void;
+  onShareAppointment: (e: React.MouseEvent, app: Appointment) => void;
+  onEditAppointment: (e: React.MouseEvent, app: Appointment) => void;
+  onDeleteAppointment: (e: React.MouseEvent, id: string) => void;
   onCreateNew: () => void;
 }
 
@@ -40,9 +47,13 @@ export const DayCardsFullscreenModal: React.FC<DayCardsFullscreenModalProps> = (
   selectedDayHoliday,
   selectedLanguage,
   recordingTimer,
+  now,
   onClose,
   onSelectDate,
   onOpenAppointment,
+  onShareAppointment,
+  onEditAppointment,
+  onDeleteAppointment,
   onCreateNew
 }) => {
   const locale = selectedLanguage.locale;
@@ -207,7 +218,7 @@ export const DayCardsFullscreenModal: React.FC<DayCardsFullscreenModalProps> = (
           ) : (
             <div className="grid grid-cols-2 gap-2.5 sm:gap-3 items-stretch" data-testid="day-cards-grid">
               {appointments.map((app) => {
-                const statusInfo = getAppointmentStatusInfo(app, recordingTimer);
+                const statusInfo = getAppointmentStatusInfo(app, recordingTimer, now);
 
                 return (
                   <div
@@ -228,19 +239,19 @@ export const DayCardsFullscreenModal: React.FC<DayCardsFullscreenModalProps> = (
                       {/* Status + alertas */}
                       <div className="flex items-start justify-between gap-1">
                         {statusInfo.key === 'recording' ? (
-                          <span className="text-[8px] font-black text-[#EF5350] uppercase bg-red-600/15 border border-red-600/30 px-1.5 py-0.5 rounded tracking-wide leading-tight animate-pulse">
+                          <span className="text-[8px] font-black text-red-700 uppercase bg-red-600/15 border border-red-600/35 px-1.5 py-0.5 rounded tracking-wide leading-tight animate-pulse">
                             {statusInfo.label}
                           </span>
                         ) : statusInfo.key === 'past_documented' || statusInfo.key === 'future_documented' ? (
-                          <span className="text-[8px] font-black text-emerald-900 uppercase bg-emerald-600/20 border border-emerald-700/25 px-1.5 py-0.5 rounded tracking-wide leading-tight">
+                          <span className="text-[8px] font-black text-black uppercase bg-[#FACC15] border border-amber-600/60 px-1.5 py-0.5 rounded tracking-wide leading-tight">
                             {statusInfo.label}
                           </span>
                         ) : statusInfo.key === 'past_closed' ? (
-                          <span className="text-[8px] font-black text-slate-900 uppercase bg-slate-900/15 border border-slate-900/25 px-1.5 py-0.5 rounded tracking-wide leading-tight">
+                          <span className="text-[8px] font-black text-white uppercase bg-red-600 border border-red-700 px-1.5 py-0.5 rounded tracking-wide leading-tight">
                             {statusInfo.label}
                           </span>
                         ) : (
-                          <span className="text-[8px] font-black text-black uppercase bg-black/10 border border-black/15 px-1.5 py-0.5 rounded tracking-wide leading-tight">
+                          <span className="text-[8px] font-black text-white uppercase bg-emerald-600 border border-emerald-700 px-1.5 py-0.5 rounded tracking-wide leading-tight">
                             {statusInfo.label}
                           </span>
                         )}
@@ -266,9 +277,11 @@ export const DayCardsFullscreenModal: React.FC<DayCardsFullscreenModalProps> = (
 
                       {/* Assunto real */}
                       <p className="text-[10.5px] font-semibold text-slate-800 leading-snug break-words whitespace-normal">
-                        {app.description && app.description.trim()
+                        {typeof app.description === 'string' && app.description.trim()
                           ? app.description
-                          : 'Sem assunto informado'}
+                          : app.description != null && String(app.description).trim()
+                            ? String(app.description)
+                            : 'Sem assunto informado'}
                       </p>
 
                       {/* Horário e Local */}
@@ -288,12 +301,44 @@ export const DayCardsFullscreenModal: React.FC<DayCardsFullscreenModalProps> = (
                       </div>
                     </div>
 
-                    {/* Tipo do compromisso em etiqueta colante na base do cartão */}
-                    <div className="pt-1">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/10 text-[#B8860B] text-[9.5px] font-black uppercase leading-tight break-words whitespace-normal">
-                        <Tag size={9.5} className="flex-shrink-0" />
+                    {/* Categoria + ações (compartilhar, editar e excluir com confirmação) */}
+                    <div className="pt-1.5 mt-0.5 border-t border-yellow-300/80 flex items-center justify-between gap-1 flex-wrap">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/10 text-[#B8860B] text-[9px] font-black uppercase leading-tight break-words whitespace-normal min-w-0">
+                        <Tag size={9} className="flex-shrink-0" />
                         <span>{app.category || 'Geral'}</span>
                       </span>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => onShareAppointment(e, app)}
+                          title="Compartilhar"
+                          aria-label="Compartilhar compromisso"
+                          data-testid={`day-card-share-${app.id}`}
+                          className="p-1.5 rounded-md bg-black/10 hover:bg-black/20 text-black transition-all active:scale-95"
+                        >
+                          <Share2 size={11.5} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => onEditAppointment(e, app)}
+                          title="Editar"
+                          aria-label="Editar compromisso"
+                          data-testid={`day-card-edit-${app.id}`}
+                          className="p-1.5 rounded-md bg-black/10 hover:bg-black/20 text-black transition-all active:scale-95"
+                        >
+                          <Edit2 size={11.5} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => onDeleteAppointment(e, app.id)}
+                          title="Excluir"
+                          aria-label="Excluir compromisso"
+                          data-testid={`day-card-delete-${app.id}`}
+                          className="p-1.5 rounded-md bg-red-600/15 hover:bg-red-600/25 text-[#EF5350] transition-all active:scale-95"
+                        >
+                          <Trash2 size={11.5} />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );

@@ -4,13 +4,19 @@ import os from "os";
 import path from "path";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
+import {
+  buildFormalClosing,
+  buildFormalOpening,
+  formatClosingTime,
+  formatMeetingMinutes,
+} from "./src/utils/minutesFormat";
 
 export const app = express();
 
 app.use(express.json({ limit: '10mb' }));
 
 // Helper handler: Health Check
-const handleHealth = (req: express.Request, res: express.Response) => {
+const handleHealth = (_req: express.Request, res: express.Response) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() });
 };
 
@@ -43,6 +49,7 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
     activeAppointmentDate = '',
     activeAppointmentTime = '',
     activeAppointmentLocation = '',
+    closingTime = '',
   } = req.body || {};
 
   const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
@@ -75,11 +82,15 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
       new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const formattedLocation = activeAppointmentLocation?.trim() || 'Local não informado';
     const fullDateExtenso = formatDateExtensoBR(activeAppointmentDate);
+    const resolvedClosingTime = formatClosingTime(closingTime);
+    const formalOpening = buildFormalOpening(activeAppointmentDate);
+    const formalClosing = buildFormalClosing(resolvedClosingTime);
 
     const contextInfo = `
 Compromisso: ${activeAppointmentTitle || 'Reunião Executiva'}
 Data: ${formattedDate}
-Horário: ${formattedTime}
+Horário de início: ${formattedTime}
+Horário de encerramento: ${resolvedClosingTime}
 Local: ${formattedLocation}
 Data por extenso: ${fullDateExtenso}
 `;
@@ -95,33 +106,27 @@ Você ouve e analisa o comentário inteiro para não perder nenhuma decisão rel
 - Elimine saudações, rodeios, repetições, exemplos secundários e comentários paralelos.
 - Sintetize exclusivamente: (1) o que foi discutido e (2) os principais encaminhamentos.
 
-ESTRUTURA OFICIAL OBRIGATÓRIA (siga exatamente este modelo, sem introduções e sem comentários extras):
+FORMATO OFICIAL OBRIGATÓRIO (siga exatamente esta ordem, sem títulos extras acima da abertura e sem blocos extras após o encerramento):
 
-# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
-## ${(activeAppointmentTitle || 'REUNIÃO EXECUTIVA').toUpperCase()}
+${formalOpening}
 
-* **DATA E HORÁRIO:** ${formattedDate} às ${formattedTime}
-* **PRESENTES:** [Liste apenas os nomes citados no comentário; se nenhum nome for citado, informe "Participantes do compromisso"]
-
----
-
-### 1. RESUMO EXECUTIVO
+### RESUMO EXECUTIVO
 [Redija em NO MÁXIMO 1 parágrafo curto (2 a 4 frases diretas) o que foi discutido e o alinhamento central da reunião.]
 
-### 2. PRINCIPAIS ENCAMINHAMENTOS
+### PRINCIPAIS ENCAMINHAMENTOS
 * [Encaminhamento principal 1 — objetivo, curto, com responsável e prazo somente se mencionados]
 * [Encaminhamento principal 2 — objetivo, curto]
 (Liste apenas os encaminhamentos concretos e essenciais, no máximo 5 tópicos curtos. Caso não haja ações futuras explícitas, registre de 1 a 2 sínteses objetivas das definições do encontro.)
 
----
-
-**LOCAL E DATA:**  
-${formattedLocation}, ${fullDateExtenso}.
+${formalClosing}
 
 DIRETRIZES ADICIONAIS:
 1. Idioma: Português do Brasil (PT-BR).
-2. Não utilize emojis para garantir compatibilidade perfeita na exportação em PDF e Word.
-3. Não invente nomes, datas, prazos ou decisões não mencionados no comentário ou no contexto.`,
+2. A primeira linha da ata deve ser EXATAMENTE: "${formalOpening}"
+3. A última linha da ata deve ser EXATAMENTE: "${formalClosing}"
+4. Não inclua cabeçalhos extras como "DATA E HORÁRIO:", "PRESENTES:" ou "LOCAL E DATA:".
+5. Não utilize emojis para garantir compatibilidade perfeita na exportação em PDF e Word.
+6. Não invente nomes, datas, prazos ou decisões não mencionados no comentário ou no contexto.`,
       store: false,
       generation_config: {
         thinking_level: "low" as const,
@@ -172,13 +177,19 @@ DIRETRIZES ADICIONAIS:
       const jsonResponse = JSON.parse(text);
       if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
         return res.json({
-          markdownReport: jsonResponse.markdownReport.trim(),
+          markdownReport: formatMeetingMinutes(jsonResponse.markdownReport.trim(), {
+            date: activeAppointmentDate,
+            closingTime: resolvedClosingTime,
+          }),
         });
       }
     } catch {
-      if (text && !text.startsWith('{') && text.includes('#')) {
+      if (text && !text.startsWith('{') && (text.includes('#') || text.length > 40)) {
         return res.json({
-          markdownReport: text,
+          markdownReport: formatMeetingMinutes(text, {
+            date: activeAppointmentDate,
+            closingTime: resolvedClosingTime,
+          }),
         });
       }
     }
@@ -357,6 +368,7 @@ interface ScheduledPushItem {
   appointmentId?: string;
   kind?: 'at_time' | 'reminder' | 'test';
   tag?: string;
+  attempts?: number;
 }
 
 interface PushStoreData {
@@ -471,6 +483,14 @@ const getTargetSubscriptions = (deviceId?: string): StoredSubscription[] => {
   return unmapped;
 };
 
+const PUSH_SEND_OPTIONS: webpush.RequestOptions = {
+  TTL: 60 * 60,
+  urgency: 'high',
+};
+
+const PUSH_RETRY_WINDOW_MS = 5 * 60 * 1000;
+const PUSH_MAX_ATTEMPTS = 3;
+
 let isDispatchingPushes = false;
 
 const dispatchDuePushes = async (): Promise<{ processed: number; sentNotifications: number }> => {
@@ -485,20 +505,29 @@ const dispatchDuePushes = async (): Promise<{ processed: number; sentNotificatio
       return { processed: 0, sentNotifications: 0 };
     }
 
-    pushStore.scheduledPushes = pushStore.scheduledPushes.filter((item) => item.targetTimestamp > now);
-    for (const item of due) {
-      if (item.id && item.kind !== 'test') {
-        pushStore.dispatchedIds[item.id] = now;
-      }
-    }
-    savePushStore();
-
+    const remainingFuture = pushStore.scheduledPushes.filter((item) => item.targetTimestamp > now);
+    const keepForRetry: ScheduledPushItem[] = [];
+    let processedCount = 0;
     let sentNotifications = 0;
     const deadEndpoints = new Set<string>();
 
     for (const item of due) {
+      const ageMs = now - item.targetTimestamp;
       const targets = getTargetSubscriptions(item.deviceId);
-      if (targets.length === 0) continue;
+
+      // Se ainda não há assinatura cadastrada para o aparelho, mantém na fila dentro da janela de 5 min
+      // para não perder o alerta caso o aparelho sincronize logo em seguida.
+      if (targets.length === 0) {
+        if (ageMs <= PUSH_RETRY_WINDOW_MS) {
+          keepForRetry.push(item);
+        } else {
+          if (item.id && item.kind !== 'test') {
+            pushStore.dispatchedIds[item.id] = now;
+          }
+          processedCount++;
+        }
+        continue;
+      }
 
       const payload = JSON.stringify({
         title: item.title,
@@ -507,30 +536,46 @@ const dispatchDuePushes = async (): Promise<{ processed: number; sentNotificatio
         appointmentId: item.appointmentId,
         kind: item.kind || 'at_time',
         tag: item.tag,
-        timestamp: item.targetTimestamp,
+        timestamp: now,
         url: item.callAlert ? `/?call=true&title=${encodeURIComponent(item.title)}` : '/'
       });
 
+      let deliveredToAny = false;
+      let hadTransientFailure = false;
+
       for (const target of targets) {
         try {
-          await webpush.sendNotification(target.subscription, payload);
+          await webpush.sendNotification(target.subscription, payload, PUSH_SEND_OPTIONS);
           sentNotifications++;
+          deliveredToAny = true;
         } catch (err: any) {
           if (err?.statusCode === 404 || err?.statusCode === 410) {
             deadEndpoints.add(target.endpoint);
           } else {
+            hadTransientFailure = true;
             console.error("Error dispatching background push:", err?.message || err);
           }
         }
       }
+
+      const nextAttempts = (item.attempts || 0) + 1;
+      if (!deliveredToAny && hadTransientFailure && nextAttempts < PUSH_MAX_ATTEMPTS && ageMs <= PUSH_RETRY_WINDOW_MS) {
+        keepForRetry.push({ ...item, attempts: nextAttempts });
+      } else {
+        processedCount++;
+        if (item.id && item.kind !== 'test') {
+          pushStore.dispatchedIds[item.id] = now;
+        }
+      }
     }
 
+    pushStore.scheduledPushes = [...remainingFuture, ...keepForRetry];
     if (deadEndpoints.size > 0) {
       pushStore.subscriptions = pushStore.subscriptions.filter((s) => !deadEndpoints.has(s.endpoint));
-      savePushStore();
     }
+    savePushStore();
 
-    return { processed: due.length, sentNotifications };
+    return { processed: processedCount, sentNotifications };
   } finally {
     isDispatchingPushes = false;
   }
@@ -617,7 +662,7 @@ const handlePushTest = async (req: express.Request, res: express.Response) => {
   const deadEndpoints = new Set<string>();
   for (const target of targets) {
     try {
-      await webpush.sendNotification(target.subscription, payload);
+      await webpush.sendNotification(target.subscription, payload, PUSH_SEND_OPTIONS);
       sent++;
     } catch (err: any) {
       if (err?.statusCode === 404 || err?.statusCode === 410) {

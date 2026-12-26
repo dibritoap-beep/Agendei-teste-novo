@@ -5,6 +5,51 @@ import serverless from "serverless-http";
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
+const MONTH_NAMES_PT = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+const OPENING_RE = /^aos\s+\d{1,2}\s+dias?\s+do\s+m[êe]s\s+de\s+[a-zçãéíóú]+\s+de\s+\d{4}\s*,?\s*deu-se\s+in[íi]cio\s+[àa]\s+reuni[ãa]o\.?$/i;
+const CLOSING_RE = /nada\s+mais\s+havendo\s+a\s+tratar\s*,?\s*a\s+reuni[ãa]o\s+encerrou-se\s+por\s+volta\s+das\s+([\d]{1,2}[:h][\d]{2})\.?/i;
+const LOCAL_DATA_RE = /^\*{0,2}\s*LOCAL\s+E\s+DATA\s*:?\s*\*{0,2}/i;
+
+const formatFormalMinutes = (raw: string, dateStr?: string, closingTime?: string): string => {
+  const baseDate = dateStr && /^\d{4}-\d{2}-\d{2}/.test(dateStr.trim())
+    ? new Date(`${dateStr.trim().slice(0, 10)}T12:00:00`)
+    : new Date();
+  const safeDate = Number.isNaN(baseDate.getTime()) ? new Date() : baseDate;
+  const opening = `Aos ${safeDate.getDate()} dias do mês de ${MONTH_NAMES_PT[safeDate.getMonth()]} de ${safeDate.getFullYear()}, deu-se início à reunião.`;
+
+  const text = (raw || '').replace(/\r\n/g, '\n').trim();
+  const matchClosing = CLOSING_RE.exec(text);
+  const rawHour = closingTime && /^\d{1,2}:\d{2}/.test(closingTime.trim())
+    ? closingTime.trim().slice(0, 5).replace(/^(\d):/, '0$1:')
+    : (matchClosing?.[1]?.replace('h', ':') || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }));
+  const closing = `Nada mais havendo a tratar, a reunião encerrou-se por volta das ${rawHour}.`;
+
+  const bodyLines: string[] = [];
+  let skipLoc = false;
+  let skippedTitle = false;
+  let skippedSub = false;
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (!skipLoc && bodyLines.length > 0 && bodyLines[bodyLines.length - 1] !== '') bodyLines.push('');
+      continue;
+    }
+    const plain = trimmed.replace(/\*\*/g, '').replace(/^[-*•]\s*/, '').trim();
+    if (!skippedTitle && (trimmed.startsWith('# ') || /^MEM[ÓO]RIA\s+DO\s+REGISTRO\s+EXECUTIVO/i.test(plain))) { skippedTitle = true; continue; }
+    if (!skippedSub && bodyLines.length === 0 && trimmed.startsWith('## ')) { skippedSub = true; continue; }
+    if (bodyLines.length === 0 && /^(DATA\s+E\s+HOR[ÁA]RIO|PRESENTES)\s*:/i.test(plain)) continue;
+    if (OPENING_RE.test(plain) || CLOSING_RE.test(plain)) continue;
+    if (LOCAL_DATA_RE.test(plain)) { skipLoc = true; continue; }
+    if (skipLoc) { if (trimmed === '---' || trimmed === '***' || trimmed === '___') skipLoc = false; continue; }
+    if (trimmed === '---' || trimmed === '***' || trimmed === '___') continue;
+    bodyLines.push(trimmed);
+  }
+  while (bodyLines.length > 0 && bodyLines[0] === '') bodyLines.shift();
+  while (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === '') bodyLines.pop();
+  const body = bodyLines.join('\n').trim();
+  return body ? `${opening}\n\n${body}\n\n${closing}` : `${opening}\n\n${closing}`;
+};
+
 app.post("/api/analyze-meeting", async (req, res) => {
   try {
     const {
@@ -14,6 +59,7 @@ app.post("/api/analyze-meeting", async (req, res) => {
       activeAppointmentDate = '',
       activeAppointmentTime = '',
       activeAppointmentLocation = '',
+      closingTime = '',
     } = req.body || {};
 
     const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
@@ -40,14 +86,19 @@ app.post("/api/analyze-meeting", async (req, res) => {
       : (activeAppointmentDate || new Date().toLocaleDateString('pt-BR'));
     const formattedTime = activeAppointmentTime || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const formattedLocation = activeAppointmentLocation?.trim() || 'Local não informado';
-    const fullDateExtenso = (activeAppointmentDate && /^\d{4}-\d{2}-\d{2}$/.test(activeAppointmentDate)
-      ? new Date(`${activeAppointmentDate}T12:00:00`)
-      : new Date()
-    ).toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+    const baseOpeningDate = activeAppointmentDate && /^\d{4}-\d{2}-\d{2}/.test(activeAppointmentDate.trim())
+      ? new Date(`${activeAppointmentDate.trim().slice(0, 10)}T12:00:00`)
+      : new Date();
+    const safeOpeningDate = Number.isNaN(baseOpeningDate.getTime()) ? new Date() : baseOpeningDate;
+    const formalOpening = `Aos ${safeOpeningDate.getDate()} dias do mês de ${MONTH_NAMES_PT[safeOpeningDate.getMonth()]} de ${safeOpeningDate.getFullYear()}, deu-se início à reunião.`;
+    const resolvedClosingTime = closingTime && /^\d{1,2}:\d{2}/.test(closingTime.trim())
+      ? closingTime.trim().slice(0, 5).replace(/^(\d):/, '0$1:')
+      : new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const formalClosing = `Nada mais havendo a tratar, a reunião encerrou-se por volta das ${resolvedClosingTime}.`;
 
     const interaction = await ai.interactions.create({
       model: "gemini-helium",
-      input: `Contexto do Compromisso:\nCompromisso: ${activeAppointmentTitle || 'Reunião Executiva'}\nData: ${formattedDate}\nHorário: ${formattedTime}\nLocal: ${formattedLocation}\n\nComentário completo capturado na reunião (leia na íntegra para compreender tudo, mas NÃO transcreva nem repita o texto integral na ata):\n"${cleanTranscript}"`,
+      input: `Contexto do Compromisso:\nCompromisso: ${activeAppointmentTitle || 'Reunião Executiva'}\nData: ${formattedDate}\nHorário de início: ${formattedTime}\nHorário de encerramento: ${resolvedClosingTime}\nLocal: ${formattedLocation}\n\nComentário completo capturado na reunião (leia na íntegra para compreender tudo, mas NÃO transcreva nem repita o texto integral na ata):\n"${cleanTranscript}"`,
       system_instruction: `Você é a inteligência executiva do sistema "AGENDEI", especializada em elaborar Atas Executivas sucintas em ${language || 'Português'}.
 
 PRINCÍPIO FUNDAMENTAL (OBRIGATÓRIO):
@@ -56,29 +107,20 @@ Você ouve e analisa o comentário inteiro para não perder nenhuma decisão rel
 - Elimine saudações, rodeios, repetições e detalhes acessórios.
 - Sintetize exclusivamente: (1) o que foi discutido e (2) os principais encaminhamentos.
 
-ESTRUTURA OFICIAL OBRIGATÓRIA:
+FORMATO OFICIAL OBRIGATÓRIO:
 
-# MEMÓRIA DO REGISTRO EXECUTIVO DA REUNIÃO
-## ${(activeAppointmentTitle || 'REUNIÃO EXECUTIVA').toUpperCase()}
+${formalOpening}
 
-* **DATA E HORÁRIO:** ${formattedDate} às ${formattedTime}
-* **PRESENTES:** [Nomes citados; se nenhum, informe "Participantes do compromisso"]
-
----
-
-### 1. RESUMO EXECUTIVO
+### RESUMO EXECUTIVO
 [Redija em NO MÁXIMO 1 parágrafo curto (2 a 4 frases diretas) o que foi discutido e o alinhamento central.]
 
-### 2. PRINCIPAIS ENCAMINHAMENTOS
+### PRINCIPAIS ENCAMINHAMENTOS
 * [Encaminhamento principal 1 — objetivo e curto]
 * [Encaminhamento principal 2 — objetivo e curto]
 
----
+${formalClosing}
 
-**LOCAL E DATA:**  
-${formattedLocation}, ${fullDateExtenso}.
-
-Sem emojis, sem citações literais e sem invenção de dados.`,
+A primeira linha deve ser exatamente "${formalOpening}" e a última linha exatamente "${formalClosing}". Sem títulos extras, sem DATA E HORÁRIO, sem PRESENTES, sem LOCAL E DATA, sem emojis, sem citações literais e sem invenção de dados.`,
       store: false,
       generation_config: { thinking_level: "low" },
       response_format: {
@@ -102,11 +144,15 @@ Sem emojis, sem citações literais e sem invenção de dados.`,
     try {
       const jsonResponse = JSON.parse(text);
       if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
-        return res.json({ markdownReport: jsonResponse.markdownReport.trim() });
+        return res.json({
+          markdownReport: formatFormalMinutes(jsonResponse.markdownReport.trim(), activeAppointmentDate, resolvedClosingTime)
+        });
       }
     } catch {
-      if (text && !text.startsWith('{') && text.includes('#')) {
-        return res.json({ markdownReport: text });
+      if (text && !text.startsWith('{') && (text.includes('#') || text.length > 40)) {
+        return res.json({
+          markdownReport: formatFormalMinutes(text, activeAppointmentDate, resolvedClosingTime)
+        });
       }
     }
 

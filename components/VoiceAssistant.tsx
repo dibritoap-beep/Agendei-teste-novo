@@ -118,7 +118,7 @@ const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
       location: parsed.location,
       category: parsed.category,
       potentialConflict: false,
-      reminders: [1440],
+      reminders: [1440, 120, 60],
       callAlert: false,
     };
   };
@@ -232,7 +232,7 @@ const VoiceAssistant: React.FC<VoiceAssistantProps> = ({
               location: cleanAiLocation || localFallbackPayload.location,
               category: normalizedAiCategory,
               potentialConflict: false,
-              reminders: [1440],
+              reminders: [1440, 120, 60],
               callAlert: !!args.me_ligar_antes,
             };
 

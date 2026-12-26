@@ -1,5 +1,3 @@
-import React from 'react';
-
 export const RarbCodingLogo = () => (
   <div className="flex flex-col items-center opacity-100 transition-opacity pb-8 mt-12 mb-4">
     <div className="flex items-center space-x-3 group transform scale-75 origin-top">

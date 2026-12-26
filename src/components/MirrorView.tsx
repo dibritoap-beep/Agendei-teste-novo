@@ -8,7 +8,7 @@ import Markdown from 'react-markdown';
 import { 
   NotebookPen, Sparkles, Calendar as CalendarIcon, 
   ChevronLeft, ChevronRight, Info, RefreshCw, LayoutGrid, List, FileText,
-  Home, Share2, X, Smartphone, Download, Check, HelpCircle, ArrowUpRight
+  Home, Share2, X, Smartphone, Download, Check, HelpCircle
 } from 'lucide-react';
 import { applyTheme, getSavedTheme } from '../utils/theme';
 import { getAppointmentStatusInfo } from '../utils/appointmentStatus';

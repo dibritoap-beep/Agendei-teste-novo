@@ -15,13 +15,12 @@ export interface AppointmentStatusInfo {
   isRecording: boolean;
 }
 
-export function isAppointmentPast(
-  app: Pick<Appointment, 'date' | 'time' | 'duration'>,
-  now: Date = new Date()
-): boolean {
-  if (!app?.date) return false;
+export function getAppointmentEndMs(
+  app: Pick<Appointment, 'date' | 'time' | 'duration'> | null | undefined
+): number | null {
+  if (!app || typeof app.date !== 'string') return null;
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(app.date.trim());
-  if (!dateMatch) return false;
+  if (!dateMatch) return null;
 
   const year = parseInt(dateMatch[1], 10);
   const month = parseInt(dateMatch[2], 10) - 1;
@@ -29,7 +28,7 @@ export function isAppointmentPast(
 
   let hour = 0;
   let minute = 0;
-  if (app.time) {
+  if (typeof app.time === 'string') {
     const timeMatch = /^(\d{1,2}):(\d{2})/.exec(app.time.trim());
     if (timeMatch) {
       hour = parseInt(timeMatch[1], 10);
@@ -38,12 +37,20 @@ export function isAppointmentPast(
   }
 
   const startMs = new Date(year, month, day, hour, minute, 0, 0).getTime();
-  if (Number.isNaN(startMs)) return false;
+  if (Number.isNaN(startMs)) return null;
 
   const durationMin = Math.max(0, Number(app.duration) || 0);
-  const endMs = startMs + durationMin * 60000;
+  return startMs + durationMin * 60000;
+}
 
-  return now.getTime() >= endMs;
+export function isAppointmentPast(
+  app: Pick<Appointment, 'date' | 'time' | 'duration'>,
+  now: Date = new Date()
+): boolean {
+  const endMs = getAppointmentEndMs(app);
+  if (endMs === null) return false;
+  const nowMs = now instanceof Date && !Number.isNaN(now.getTime()) ? now.getTime() : Date.now();
+  return nowMs >= endMs;
 }
 
 export function getAppointmentStatusInfo(
@@ -51,8 +58,8 @@ export function getAppointmentStatusInfo(
   recordingTimer?: { id: string; time: number; isRecording: boolean } | null,
   now: Date = new Date()
 ): AppointmentStatusInfo {
-  const isReport = !!app.hasReport;
-  const isRecording = !!(recordingTimer?.id === app.id && recordingTimer.isRecording);
+  const isReport = !!app?.hasReport;
+  const isRecording = !!(app?.id && recordingTimer?.id === app.id && recordingTimer.isRecording);
   const isPast = isAppointmentPast(app, now);
 
   if (isRecording) {
