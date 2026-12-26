@@ -4,6 +4,7 @@ import ReactDOM from 'react-dom/client';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import App from './App';
 import MirrorView from './src/components/MirrorView';
+import { SponsorAdminView } from './src/components/SponsorAdminView';
 import { registerSW } from 'virtual:pwa-register';
 import './index.css';
 
@@ -117,6 +118,7 @@ root.render(
         <Routes>
           <Route path="/" element={<App />} />
           <Route path="/mirror/:mirrorId" element={<MirrorView />} />
+          <Route path="/admin/patrocinadores" element={<SponsorAdminView />} />
         </Routes>
       </BrowserRouter>
     </ErrorBoundary>

@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -807,4 +808,384 @@ app.get("/api/cron/check-reminders", handlePushCron);
 app.get("/cron/check-reminders", handlePushCron);
 app.post("/api/cron/check-reminders", handlePushCron);
 app.post("/cron/check-reminders", handlePushCron);
+
+// ============================================================
+// Gerenciamento Restrito de Patrocinadores (Acesso Admin)
+// ============================================================
+interface SponsorRecord {
+  id: string;
+  title: string;
+  description: string;
+  cta: string;
+  link: string;
+  color: string;
+  textColor: string;
+  createdAt?: number;
+}
+
+interface SponsorStoreData {
+  sponsors: SponsorRecord[];
+  adminPasswordHash: string | null;
+}
+
+const SPONSOR_STYLE_PRESETS: Record<string, { color: string; textColor: string }> = {
+  brasil: { color: "bg-gradient-to-r from-[#002776] to-[#009B3A]", textColor: "text-white" },
+  ouro: { color: "bg-gradient-to-r from-[#FEDF00] to-orange-400", textColor: "text-[#002776]" },
+  grafite: { color: "bg-gradient-to-r from-slate-800 to-slate-600", textColor: "text-white" },
+  azul: { color: "bg-gradient-to-r from-[#0F52BA] to-[#1A2B4C]", textColor: "text-white" },
+  esmeralda: { color: "bg-gradient-to-r from-emerald-800 to-emerald-500", textColor: "text-white" },
+  vinho: { color: "bg-gradient-to-r from-rose-900 to-rose-700", textColor: "text-white" },
+};
+
+const DEFAULT_SPONSORS: SponsorRecord[] = [
+  {
+    id: "sponsor_mobbrasil",
+    title: "MOBBRASIL",
+    description: "A EMPRESA PARCEIRA DO AGENDEI!",
+    cta: "Conhecer",
+    link: "https://mobbrasil.com",
+    color: SPONSOR_STYLE_PRESETS.brasil.color,
+    textColor: SPONSOR_STYLE_PRESETS.brasil.textColor,
+  },
+  {
+    id: "sponsor_agendei_pro",
+    title: "Agendei PRO",
+    description: "Remova os anúncios e tenha transcrições ilimitadas.",
+    cta: "Assinar Agora",
+    link: "https://seusite.com/pro",
+    color: SPONSOR_STYLE_PRESETS.ouro.color,
+    textColor: SPONSOR_STYLE_PRESETS.ouro.textColor,
+  },
+  {
+    id: "sponsor_home_office",
+    title: "Equipamentos para Home Office",
+    description: "Microfones e webcams com até 40% de desconto.",
+    cta: "Ver Ofertas",
+    link: "https://seusite.com/loja",
+    color: SPONSOR_STYLE_PRESETS.grafite.color,
+    textColor: SPONSOR_STYLE_PRESETS.grafite.textColor,
+  },
+];
+
+const resolveSponsorStorePath = (): string => {
+  const dir = path.dirname(PUSH_STORE_FILE);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, 'sponsors-store.json');
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'agendei-data');
+    try {
+      fs.mkdirSync(fallbackDir, { recursive: true });
+    } catch {
+      // ignore fallback mkdir errors
+    }
+    return path.join(fallbackDir, 'sponsors-store.json');
+  }
+};
+
+const SPONSOR_STORE_FILE = resolveSponsorStorePath();
+
+const loadSponsorStore = (): SponsorStoreData => {
+  try {
+    if (fs.existsSync(SPONSOR_STORE_FILE)) {
+      const raw = fs.readFileSync(SPONSOR_STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      return {
+        sponsors: Array.isArray(parsed.sponsors) ? parsed.sponsors : [...DEFAULT_SPONSORS],
+        adminPasswordHash: typeof parsed.adminPasswordHash === 'string' && parsed.adminPasswordHash ? parsed.adminPasswordHash : null,
+      };
+    }
+  } catch (err) {
+    console.warn("Não foi possível carregar sponsors-store.json, usando padrão:", err);
+  }
+  return { sponsors: [...DEFAULT_SPONSORS], adminPasswordHash: null };
+};
+
+const sponsorStore: SponsorStoreData = loadSponsorStore();
+
+const saveSponsorStore = () => {
+  const dir = path.dirname(SPONSOR_STORE_FILE);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = `${SPONSOR_STORE_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(sponsorStore, null, 2), 'utf8');
+  fs.renameSync(tmpFile, SPONSOR_STORE_FILE);
+};
+
+const hashPassword = (password: string): string => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+};
+
+const verifyScryptHash = (password: string, storedHash: string): boolean => {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(keyHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+};
+
+const verifyEnvPassword = (password: string, envPass: string): boolean => {
+  const a = crypto.createHash('sha256').update(password).digest();
+  const b = crypto.createHash('sha256').update(envPass).digest();
+  return crypto.timingSafeEqual(a, b);
+};
+
+const getEnvAdminPassword = (): string => (process.env.SPONSORS_ADMIN_PASSWORD || '').trim();
+
+const getAdminAuthSource = (): 'env' | 'local' | 'none' => {
+  if (getEnvAdminPassword()) return 'env';
+  if (sponsorStore.adminPasswordHash) return 'local';
+  return 'none';
+};
+
+const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const adminSessions = new Map<string, number>();
+
+const createAdminSession = (): string => {
+  const now = Date.now();
+  for (const [tok, exp] of adminSessions.entries()) {
+    if (exp <= now) adminSessions.delete(tok);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(token, now + ADMIN_SESSION_TTL_MS);
+  return token;
+};
+
+const extractBearerToken = (req: express.Request): string | null => {
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return null;
+  const token = auth.slice(7).trim();
+  return token || null;
+};
+
+const isAdminAuthenticated = (req: express.Request): boolean => {
+  const token = extractBearerToken(req);
+  if (!token) return false;
+  const expiresAt = adminSessions.get(token);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    adminSessions.delete(token);
+    return false;
+  }
+  return true;
+};
+
+const requireSponsorAdmin = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!isAdminAuthenticated(req)) {
+    res.status(401).json({ error: 'Acesso restrito ao administrador.' });
+    return;
+  }
+  next();
+};
+
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const MAX_AUTH_ATTEMPTS = 10;
+
+const checkAuthRateLimit = (req: express.Request, res: express.Response): boolean => {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const entry = authAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MAX_AUTH_ATTEMPTS) {
+    res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.' });
+    return false;
+  }
+  entry.count += 1;
+  return true;
+};
+
+const isValidHttpUrl = (rawUrl: string): boolean => {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+};
+
+const toPublicSponsor = (s: SponsorRecord) => ({
+  id: s.id,
+  title: s.title,
+  description: s.description,
+  cta: s.cta,
+  link: s.link,
+  color: s.color,
+  textColor: s.textColor,
+});
+
+const handleGetSponsors = (_req: express.Request, res: express.Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ sponsors: sponsorStore.sponsors.map(toPublicSponsor) });
+};
+
+const handleGetSponsorAdminStatus = (req: express.Request, res: express.Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const source = getAdminAuthSource();
+  res.json({
+    configured: source !== 'none',
+    source,
+    authenticated: isAdminAuthenticated(req),
+  });
+};
+
+const handleSponsorAdminSetup = (req: express.Request, res: express.Response) => {
+  if (!checkAuthRateLimit(req, res)) return;
+  if (getAdminAuthSource() !== 'none') {
+    res.status(409).json({ error: 'A senha de administrador já está configurada.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'A senha deve ter entre 6 e 128 caracteres.' });
+    return;
+  }
+  try {
+    sponsorStore.adminPasswordHash = hashPassword(password);
+    saveSponsorStore();
+    const token = createAdminSession();
+    res.status(201).json({ success: true, token });
+  } catch (err) {
+    console.error('Erro ao salvar senha de administrador:', err);
+    res.status(500).json({ error: 'Não foi possível salvar a senha de administrador.' });
+  }
+};
+
+const handleSponsorAdminLogin = (req: express.Request, res: express.Response) => {
+  if (!checkAuthRateLimit(req, res)) return;
+  const source = getAdminAuthSource();
+  if (source === 'none') {
+    res.status(409).json({ error: 'Configure a senha de administrador primeiro.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+  if (!password) {
+    res.status(400).json({ error: 'Informe a senha de administrador.' });
+    return;
+  }
+  const valid =
+    source === 'env'
+      ? verifyEnvPassword(password, getEnvAdminPassword())
+      : !!sponsorStore.adminPasswordHash && verifyScryptHash(password, sponsorStore.adminPasswordHash);
+
+  if (!valid) {
+    res.status(401).json({ error: 'Senha incorreta.' });
+    return;
+  }
+
+  const key = req.ip || 'unknown';
+  authAttempts.delete(key);
+  const token = createAdminSession();
+  res.json({ success: true, token });
+};
+
+const handleSponsorAdminLogout = (req: express.Request, res: express.Response) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    adminSessions.delete(token);
+  }
+  res.json({ success: true });
+};
+
+const handleCreateSponsor = (req: express.Request, res: express.Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const cta = typeof req.body?.cta === 'string' ? req.body.cta.trim() : '';
+  const link = typeof req.body?.link === 'string' ? req.body.link.trim() : '';
+  const styleKey = typeof req.body?.styleKey === 'string' ? req.body.styleKey.trim() : 'brasil';
+
+  if (!title || title.length > 80) {
+    res.status(400).json({ error: 'Informe um título válido (até 80 caracteres).' });
+    return;
+  }
+  if (!description || description.length > 180) {
+    res.status(400).json({ error: 'Informe uma descrição válida (até 180 caracteres).' });
+    return;
+  }
+  if (!cta || cta.length > 40) {
+    res.status(400).json({ error: 'Informe o texto do botão (até 40 caracteres).' });
+    return;
+  }
+  if (!link || link.length > 500 || !isValidHttpUrl(link)) {
+    res.status(400).json({ error: 'Informe um link válido começando com https:// ou http://.' });
+    return;
+  }
+
+  const preset = SPONSOR_STYLE_PRESETS[styleKey] || SPONSOR_STYLE_PRESETS.brasil;
+  const newSponsor: SponsorRecord = {
+    id: `sponsor_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    title,
+    description,
+    cta,
+    link,
+    color: preset.color,
+    textColor: preset.textColor,
+    createdAt: Date.now(),
+  };
+
+  try {
+    sponsorStore.sponsors.push(newSponsor);
+    saveSponsorStore();
+    res.status(201).json({ success: true, sponsor: toPublicSponsor(newSponsor) });
+  } catch (err) {
+    console.error('Erro ao salvar patrocinador:', err);
+    res.status(500).json({ error: 'Erro ao salvar patrocinador.' });
+  }
+};
+
+const handleDeleteSponsor = (req: express.Request, res: express.Response) => {
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    res.status(400).json({ error: 'Identificador de patrocinador inválido.' });
+    return;
+  }
+  const index = sponsorStore.sponsors.findIndex((s) => s.id === id);
+  if (index === -1) {
+    res.status(404).json({ error: 'Patrocinador não encontrado.' });
+    return;
+  }
+
+  try {
+    sponsorStore.sponsors.splice(index, 1);
+    saveSponsorStore();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Erro ao excluir patrocinador:', err);
+    res.status(500).json({ error: 'Erro ao excluir patrocinador.' });
+  }
+};
+
+app.get("/api/sponsors", handleGetSponsors);
+app.get("/sponsors", handleGetSponsors);
+
+app.get("/api/sponsors/admin/status", handleGetSponsorAdminStatus);
+app.get("/sponsors/admin/status", handleGetSponsorAdminStatus);
+
+app.post("/api/sponsors/admin/setup", handleSponsorAdminSetup);
+app.post("/sponsors/admin/setup", handleSponsorAdminSetup);
+
+app.post("/api/sponsors/admin/login", handleSponsorAdminLogin);
+app.post("/sponsors/admin/login", handleSponsorAdminLogin);
+
+app.post("/api/sponsors/admin/logout", handleSponsorAdminLogout);
+app.post("/sponsors/admin/logout", handleSponsorAdminLogout);
+
+app.post("/api/sponsors", requireSponsorAdmin, handleCreateSponsor);
+app.post("/sponsors", requireSponsorAdmin, handleCreateSponsor);
+
+app.delete("/api/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);
+app.delete("/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);
+
+
 

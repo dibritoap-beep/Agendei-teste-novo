@@ -31,3 +31,14 @@ export enum VoiceState {
   PROCESSING = 'PROCESSING',
   ERROR = 'ERROR'
 }
+
+export interface Sponsor {
+  id: string;
+  title: string;
+  description: string;
+  cta: string;
+  link: string;
+  color: string;
+  textColor: string;
+}
+
