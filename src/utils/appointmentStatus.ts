@@ -54,13 +54,13 @@ export function isAppointmentPast(
 }
 
 export function getAppointmentStatusInfo(
-  app: Pick<Appointment, 'id' | 'date' | 'time' | 'duration' | 'hasReport'>,
+  app: Pick<Appointment, 'id' | 'date' | 'time' | 'duration' | 'hasReport' | 'isEnded'>,
   recordingTimer?: { id: string; time: number; isRecording: boolean } | null,
   now: Date = new Date()
 ): AppointmentStatusInfo {
   const isReport = !!app?.hasReport;
   const isRecording = !!(app?.id && recordingTimer?.id === app.id && recordingTimer.isRecording);
-  const isPast = isAppointmentPast(app, now);
+  const isPast = Boolean(app?.isEnded) || isAppointmentPast(app, now);
 
   if (isRecording) {
     return {

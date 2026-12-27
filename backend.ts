@@ -33,6 +33,8 @@ const formatDateBR = (dateStr?: string) => {
 const handleAnalyzeMeeting = async (req: express.Request, res: express.Response) => {
   const {
     transcript = '',
+    audioBase64 = '',
+    audioMimeType = '',
     language = 'Português',
     activeAppointmentTitle = '',
     activeAppointmentDate = '',
@@ -44,7 +46,14 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
 
   const normalizedTranscript =
     typeof transcript === 'string' ? transcript.replace(/\s+/g, ' ').trim() : '';
-  if (!normalizedTranscript) {
+  const cleanAudioBase64 =
+    typeof audioBase64 === 'string' ? audioBase64.replace(/^data:[^;]+;base64,/, '').trim() : '';
+  const safeAudioMimeType =
+    typeof audioMimeType === 'string' && /^audio\/[\w.+-]+/i.test(audioMimeType.trim())
+      ? audioMimeType.trim().split(';')[0]
+      : 'audio/webm';
+
+  if (!normalizedTranscript && !cleanAudioBase64) {
     return res.status(400).json({
       error: "Nenhum comentário ou nota foi informado para gerar a ata.",
     });
@@ -115,7 +124,7 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
     const systemInstruction = `Você é a inteligência executiva do sistema "AGENDEI". Gere uma ata executiva RÁPIDA e SUCINTA em ${language || 'Português'} (PT-BR).
 
 REGRAS OBRIGATÓRIAS:
-- Leia todo o comentário para não perder decisões, mas NÃO transcreva na íntegra e NÃO repita falas longas.
+- Leia ou ouça todo o conteúdo para não perder decisões, mas NÃO transcreva na íntegra e NÃO repita falas longas.
 - Elimine saudações, rodeios e repetições. Seja direto e objetivo.
 - Responda APENAS em Markdown limpo (sem bloco \`\`\` e sem JSON), seguindo exatamente esta estrutura:
 
@@ -131,7 +140,19 @@ ${formalOpening}
 
 ${formalClosing}`;
 
-    const inputPrompt = `Contexto: ${contextInfo}\n\nNotas da reunião:\n"${cleanTranscript}"`;
+    const inputContent: any = cleanAudioBase64
+      ? [
+          {
+            type: 'audio',
+            mime_type: safeAudioMimeType,
+            data: cleanAudioBase64,
+          },
+          {
+            type: 'text',
+            text: `Contexto: ${contextInfo}\n${cleanTranscript ? `Notas complementares:\n"${cleanTranscript}"\n` : ''}Ouça o áudio desta reunião e gere a ata executiva sucinta no formato oficial.`,
+          },
+        ]
+      : `Contexto: ${contextInfo}\n\nNotas da reunião:\n"${cleanTranscript}"`;
 
     if (wantsStream) {
       let rawText = '';
@@ -141,7 +162,7 @@ ${formalClosing}`;
       const streamIter = await Promise.race([
         ai.interactions.create({
           model: 'gemini-3.5-flash-lite',
-          input: inputPrompt,
+          input: inputContent,
           system_instruction: systemInstruction,
           store: false,
           stream: true,
@@ -202,7 +223,7 @@ ${formalClosing}`;
     const interaction = await Promise.race([
       ai.interactions.create({
         model: 'gemini-3.5-flash-lite',
-        input: inputPrompt,
+        input: inputContent,
         system_instruction: systemInstruction,
         store: false,
         generation_config: {

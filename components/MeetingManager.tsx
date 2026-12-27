@@ -31,6 +31,11 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   const finalizeTimerRef = useRef<any>(null);
   const progressTickerRef = useRef<any>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordedAudioRef = useRef<{ base64: string; mimeType: string } | null>(null);
+  const wasRecordingSessionRef = useRef(false);
   const transcriptRef = useRef('');
   const committedTranscriptRef = useRef('');
   const sessionTranscriptRef = useRef('');
@@ -46,6 +51,17 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     if (progressTickerRef.current) {
       clearInterval(progressTickerRef.current);
       progressTickerRef.current = null;
+    }
+  };
+
+  const stopMediaTracksOnly = () => {
+    if (mediaStreamRef.current) {
+      try {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      } catch {
+        // ignore track stop error
+      }
+      mediaStreamRef.current = null;
     }
   };
 
@@ -81,8 +97,20 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         }
         abortControllerRef.current = null;
       }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore stop error
+        }
+      }
+      mediaRecorderRef.current = null;
+      stopMediaTracksOnly();
       if (recognitionRef.current) {
         try {
+          recognitionRef.current.onresult = null;
+          recognitionRef.current.onerror = null;
+          recognitionRef.current.onend = null;
           recognitionRef.current.abort?.();
           recognitionRef.current.stop?.();
         } catch {
@@ -92,6 +120,100 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       }
     };
   }, []);
+
+  const startMediaRecorderFallback = async () => {
+    if (!isRecordingActiveRef.current || mediaRecorderRef.current) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!isRecordingActiveRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      recordedAudioRef.current = null;
+
+      let options: MediaRecorderOptions | undefined;
+      for (const candidate of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']) {
+        if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(candidate)) {
+          options = { mimeType: candidate };
+          break;
+        }
+      }
+
+      const recorder = options ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.start(1000);
+      mediaRecorderRef.current = recorder;
+      setMicError(null);
+    } catch {
+      // Silencioso: usuário ainda pode digitar ou finalizar pela pauta da reunião
+    }
+  };
+
+  const stopMediaCapture = (): Promise<{ base64: string; mimeType: string } | null> => {
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+
+    if (!recorder || recorder.state === 'inactive') {
+      stopMediaTracksOnly();
+      return Promise.resolve(recordedAudioRef.current);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        stopMediaTracksOnly();
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        if (!chunks.length) {
+          resolve(recordedAudioRef.current);
+          return;
+        }
+        const mimeType = recorder.mimeType || 'audio/webm';
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size < 256 || blob.size > 7 * 1024 * 1024) {
+          resolve(recordedAudioRef.current);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          if (base64) {
+            const audio = { base64, mimeType: mimeType.split(';')[0] || 'audio/webm' };
+            recordedAudioRef.current = audio;
+            resolve(audio);
+          } else {
+            resolve(recordedAudioRef.current);
+          }
+        };
+        reader.onerror = () => resolve(recordedAudioRef.current);
+        reader.readAsDataURL(blob);
+      };
+
+      const guardTimer = setTimeout(finish, 350);
+      recorder.onstop = () => {
+        clearTimeout(guardTimer);
+        finish();
+      };
+      try {
+        recorder.stop();
+      } catch {
+        clearTimeout(guardTimer);
+        finish();
+      }
+    });
+  };
 
   const createAndStartRecognition = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -139,10 +261,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         return;
       }
       console.error("Erro Recognition:", err);
-      if (err === 'not-allowed' || err === 'service-not-allowed') {
-        setMicError("Acesso ao microfone foi recusado ou bloqueado pelo navegador. Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!");
-      } else {
-        setMicError(`Erro no microfone (${err}). Você ainda pode digitar, colar ou editar seus pontos livremente abaixo!`);
+      if (err === 'not-allowed' || err === 'service-not-allowed' || err === 'audio-capture' || err === 'network') {
+        void startMediaRecorderFallback();
       }
     };
 
@@ -163,7 +283,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
           clearTimeout(finalizeTimerRef.current);
           finalizeTimerRef.current = null;
         }
-        submitCapturedMeeting();
+        void submitCapturedMeeting();
         return;
       }
 
@@ -183,16 +303,12 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       recognition.start();
     } catch (e) {
       console.error("Erro ao iniciar SpeechRecognition:", e);
+      void startMediaRecorderFallback();
     }
   };
 
   const startRecording = async () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      setMicError("Seu navegador não suporta reconhecimento de voz. Digite ou cole os pontos abaixo.");
-      return;
-    }
 
     try {
       clearTimers();
@@ -200,6 +316,9 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       isPausedRef.current = false;
       isProcessingRef.current = false;
       isRecordingActiveRef.current = true;
+      wasRecordingSessionRef.current = true;
+      recordedAudioRef.current = null;
+      audioChunksRef.current = [];
       setIsPaused(false);
       setStatus(VoiceState.RECORDING);
       const existingNotes = transcriptBuffer.trim();
@@ -210,7 +329,11 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       timerRef.current = 0;
       setMicError(null);
 
-      createAndStartRecognition();
+      if (SpeechRecognition) {
+        createAndStartRecognition();
+      } else {
+        void startMediaRecorderFallback();
+      }
 
       intervalRef.current = setInterval(() => {
         if (isPausedRef.current) return;
@@ -245,8 +368,22 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
           // ignore stop error
         }
       }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        try {
+          mediaRecorderRef.current.pause?.();
+        } catch {
+          // ignore pause error
+        }
+      }
     } else {
       createAndStartRecognition();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'paused') {
+        try {
+          mediaRecorderRef.current.resume?.();
+        } catch {
+          // ignore resume error
+        }
+      }
     }
   };
 
@@ -272,28 +409,46 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     isProcessingRef.current = true;
     isRecordingActiveRef.current = false;
     clearTimers();
-    recognitionRef.current = null;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+      } catch {
+        // ignore cleanup
+      }
+      recognitionRef.current = null;
+    }
 
     if (onRecordingStateChange) onRecordingStateChange(false);
 
-    const finalTranscript = (
+    setStatus(VoiceState.PROCESSING);
+    setGenerationPercent(10);
+    setGenerationStage('Preparando conteúdo...');
+    setMicError(null);
+
+    const capturedAudio = await stopMediaCapture();
+
+    let finalTranscript = (
       transcriptRef.current ||
       [committedTranscriptRef.current, sessionTranscriptRef.current].filter(Boolean).join(' ') ||
       transcriptBuffer
     ).trim();
 
-    if (!finalTranscript) {
-      setMicError("Nenhum texto ou áudio capturado. Digite os pontos da reunião no campo de texto ou grave com o microfone.");
-      setStatus(VoiceState.IDLE);
-      isStoppingRef.current = false;
-      isProcessingRef.current = false;
-      return;
+    if (!finalTranscript && !capturedAudio) {
+      if (wasRecordingSessionRef.current) {
+        finalTranscript = `Reunião realizada e encerrada após gravação de ${Math.max(1, timerRef.current)} segundos. Compromisso: ${activeAppointment?.title || 'Reunião Executiva'}.${activeAppointment?.description ? ` Pautas previstas: ${activeAppointment.description}.` : ''}${activeAppointment?.location ? ` Local: ${activeAppointment.location}.` : ''}`;
+      } else {
+        setMicError("Nenhum texto ou áudio capturado. Digite os pontos da reunião no campo de texto ou grave com o microfone.");
+        setStatus(VoiceState.IDLE);
+        isStoppingRef.current = false;
+        isProcessingRef.current = false;
+        return;
+      }
     }
 
-    setStatus(VoiceState.PROCESSING);
-    setGenerationPercent(12);
+    setGenerationPercent(16);
     setGenerationStage('Enviando anotações...');
-    setMicError(null);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -306,104 +461,131 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     }, 30000);
 
     progressTickerRef.current = setInterval(() => {
-      setGenerationPercent((prev) => (prev < 82 ? prev + 3 : prev));
-    }, 350);
+      setGenerationPercent((prev) => (prev < 84 ? prev + 3 : prev));
+    }, 320);
+
+    const parseSsePayload = (rawText: string): string => {
+      let parsedReport = '';
+      const blocks = rawText.split('\n\n');
+      for (const rawBlock of blocks) {
+        const trimmed = rawBlock.trim();
+        if (!trimmed) continue;
+        const dataLine = trimmed.split('\n').find((line) => line.startsWith('data:'));
+        if (!dataLine) continue;
+        const payloadStr = dataLine.slice(5).trim();
+        if (!payloadStr) continue;
+        const evt = JSON.parse(payloadStr);
+        if (evt.type === 'progress') {
+          if (typeof evt.percent === 'number') {
+            setGenerationPercent((prev) => Math.max(prev, Math.min(99, evt.percent)));
+          }
+          if (typeof evt.stage === 'string' && evt.stage) {
+            setGenerationStage(evt.stage);
+          }
+        } else if (evt.type === 'done') {
+          setGenerationPercent(100);
+          setGenerationStage(evt.stage || 'Memória concluída!');
+          parsedReport = (evt.markdownReport || evt.report || '').trim();
+        } else if (evt.type === 'error') {
+          throw new Error(evt.error || 'Erro ao gerar a ata executiva.');
+        }
+      }
+      return parsedReport;
+    };
 
     try {
       const closingTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-      const response = await fetch('/api/analyze-meeting', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          transcript: finalTranscript,
-          language: selectedLanguage.name || 'Português',
-          termsAccepted: true,
-          activeAppointmentTitle: activeAppointment?.title || 'Reunião Executiva',
-          activeAppointmentDate: activeAppointment?.date || '',
-          activeAppointmentTime: activeAppointment?.time || '',
-          activeAppointmentLocation: activeAppointment?.location || '',
-          closingTime,
-          stream: true,
-        }),
-      });
+      const requestBody = {
+        transcript: finalTranscript,
+        audioBase64: capturedAudio?.base64 || '',
+        audioMimeType: capturedAudio?.mimeType || '',
+        language: selectedLanguage.name || 'Português',
+        termsAccepted: true,
+        activeAppointmentTitle: activeAppointment?.title || 'Reunião Executiva',
+        activeAppointmentDate: activeAppointment?.date || '',
+        activeAppointmentTime: activeAppointment?.time || '',
+        activeAppointmentLocation: activeAppointment?.location || '',
+        closingTime,
+      };
 
-      if (!response.ok) {
-        let errMsg = "Não foi possível gerar o resumo executivo da ata.";
-        try {
-          const errData = await response.json();
-          if (errData && errData.error) {
-            errMsg = errData.error;
-          }
-        } catch (_) {}
-        throw new Error(errMsg);
-      }
+      const fetchMinutes = async (useStream: boolean): Promise<string> => {
+        const response = await fetch('/api/analyze-meeting', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(useStream ? { Accept: 'text/event-stream' } : {}),
+          },
+          signal: controller.signal,
+          body: JSON.stringify({ ...requestBody, stream: useStream }),
+        });
 
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      let reportText = '';
+        if (!response.ok) {
+          let errMsg = "Não foi possível gerar o resumo executivo da ata.";
+          try {
+            const errData = await response.json();
+            if (errData && errData.error) {
+              errMsg = errData.error;
+            }
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
 
-      if (contentType.includes('text/event-stream') && response.body) {
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/event-stream')) {
+          if (response.body) {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            let streamedReport = '';
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
 
-          let sepIndex = buffer.indexOf('\n\n');
-          while (sepIndex !== -1) {
-            const rawEvent = buffer.slice(0, sepIndex).trim();
-            buffer = buffer.slice(sepIndex + 2);
-            sepIndex = buffer.indexOf('\n\n');
-
-            if (!rawEvent) continue;
-            const dataLine = rawEvent
-              .split('\n')
-              .find((line) => line.startsWith('data:'));
-            if (!dataLine) continue;
-
-            const payloadStr = dataLine.slice(5).trim();
-            if (!payloadStr) continue;
-
-            try {
-              const evt = JSON.parse(payloadStr);
-              if (evt.type === 'progress') {
-                if (typeof evt.percent === 'number') {
-                  setGenerationPercent((prev) => Math.max(prev, Math.min(99, evt.percent)));
-                }
-                if (typeof evt.stage === 'string' && evt.stage) {
-                  setGenerationStage(evt.stage);
-                }
-              } else if (evt.type === 'done') {
-                setGenerationPercent(100);
-                setGenerationStage(evt.stage || 'Memória concluída!');
-                reportText = (evt.markdownReport || evt.report || '').trim();
-              } else if (evt.type === 'error') {
-                throw new Error(evt.error || 'Erro ao gerar a ata executiva.');
-              }
-            } catch (parseErr: any) {
-              if (parseErr?.message && !String(parseErr.message).includes('JSON')) {
-                throw parseErr;
+              const lastSep = buffer.lastIndexOf('\n\n');
+              if (lastSep !== -1) {
+                const readyChunk = buffer.slice(0, lastSep + 2);
+                buffer = buffer.slice(lastSep + 2);
+                const partialDone = parseSsePayload(readyChunk);
+                if (partialDone) streamedReport = partialDone;
               }
             }
+            if (buffer.trim()) {
+              const tailDone = parseSsePayload(buffer);
+              if (tailDone) streamedReport = tailDone;
+            }
+            return streamedReport;
           }
+          const fullSseText = await response.text();
+          return parseSsePayload(fullSseText);
         }
-      } else {
+
         const result = await response.json();
         setGenerationPercent(100);
         setGenerationStage('Memória concluída!');
-        reportText = (result.markdownReport || result.report || '').trim();
+        return (result.markdownReport || result.report || '').trim();
+      };
+
+      let reportText = '';
+      try {
+        reportText = await fetchMinutes(true);
+      } catch (streamErr: any) {
+        if (controller.signal.aborted) throw streamErr;
+        // Fallback automático em JSON caso o stream SSE oscile em rede móvel
+        setGenerationStage('Concluindo registro...');
+        reportText = await fetchMinutes(false);
+      }
+
+      if (!reportText) {
+        reportText = await fetchMinutes(false);
       }
 
       if (!reportText) {
         throw new Error("A IA não retornou o resumo executivo da ata. Tente novamente.");
       }
 
+      wasRecordingSessionRef.current = false;
       onReportGenerated({
         id: Math.random().toString(36).substr(2, 9),
         appointmentId: activeAppointment?.id || '',
@@ -448,20 +630,33 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       restartTimerRef.current = null;
     }
 
+    setStatus(VoiceState.PROCESSING);
+    setGenerationPercent(8);
+    setGenerationStage('Encerrando captura...');
+
     const activeRec = recognitionRef.current;
-    if (activeRec && status !== VoiceState.IDLE) {
+    recognitionRef.current = null;
+
+    if (activeRec && !isPausedRef.current) {
       try {
         activeRec.stop();
         finalizeTimerRef.current = setTimeout(() => {
-          submitCapturedMeeting();
-        }, 250);
+          try {
+            activeRec.onresult = null;
+            activeRec.onerror = null;
+            activeRec.onend = null;
+          } catch {
+            // ignore cleanup
+          }
+          void submitCapturedMeeting();
+        }, 200);
         return;
       } catch {
         // fall through to direct submit
       }
     }
 
-    submitCapturedMeeting();
+    void submitCapturedMeeting();
   };
 
   const formatTime = (s: number) => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toString().padStart(2, '0')}`;
@@ -580,15 +775,30 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
                     isRecordingActiveRef.current = false;
                     isStoppingRef.current = false;
                     isPausedRef.current = false;
+                    wasRecordingSessionRef.current = false;
                     clearTimers();
                     committedTranscriptRef.current = '';
                     sessionTranscriptRef.current = '';
                     transcriptRef.current = '';
+                    audioChunksRef.current = [];
+                    recordedAudioRef.current = null;
                     setTranscriptBuffer('');
+                    setMicError(null);
                     setStatus(VoiceState.IDLE);
                     if (onRecordingStateChange) onRecordingStateChange(false);
+                    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                      try { mediaRecorderRef.current.stop(); } catch {}
+                    }
+                    mediaRecorderRef.current = null;
+                    stopMediaTracksOnly();
                     if (recognitionRef.current) {
-                      try { recognitionRef.current.abort?.(); recognitionRef.current.stop?.(); } catch {}
+                      try {
+                        recognitionRef.current.onresult = null;
+                        recognitionRef.current.onerror = null;
+                        recognitionRef.current.onend = null;
+                        recognitionRef.current.abort?.();
+                        recognitionRef.current.stop?.();
+                      } catch {}
                       recognitionRef.current = null;
                     }
                   }

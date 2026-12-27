@@ -537,6 +537,8 @@ textarea::placeholder {
   margin-bottom: 0.85rem;
   line-height: 1.65;
   color: #FFFFFF;
+  text-align: justify;
+  text-justify: inter-word;
 }
 
 .markdown-body ul {
@@ -549,6 +551,8 @@ textarea::placeholder {
   margin-bottom: 0.5rem;
   line-height: 1.55;
   color: #FFFFFF;
+  text-align: justify;
+  text-justify: inter-word;
 }
 
 .markdown-body strong {

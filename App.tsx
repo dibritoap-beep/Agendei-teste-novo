@@ -1043,16 +1043,21 @@ const App: React.FC = () => {
   };
 
   const handleReportGenerated = (report: MeetingReport) => {
-    setReports(prev => [...prev, report]);
+    setReports(prev => [...prev.filter(r => r.appointmentId !== report.appointmentId), report]);
     setAppointments(prev => prev.map(app => 
-      app.id === report.appointmentId ? { ...app, hasReport: true } : app
+      app.id === report.appointmentId
+        ? { ...app, hasReport: true, isEnded: true, endedAt: report.timestamp }
+        : app
     ));
+    setRecordingTimer(null);
 
     // Sync to Firestore if mirroring is active
     if (mirrorId) {
       updateDoc(doc(db, 'appointments', report.appointmentId), {
         hasReport: true,
-        status: 'CONCLUÍDO',
+        isEnded: true,
+        endedAt: report.timestamp,
+        status: 'ENCERRADO E DOCUMENTADO',
         markdownReport: report.markdownReport
       }).catch(e => console.error("Firestore report status update error:", e));
     }
@@ -1289,17 +1294,24 @@ _Enviado via AGENDEI_`.trim();
         return;
       }
 
-      // Parágrafos comuns (Resumo Executivo, etc)
+      // Parágrafos comuns (Abertura, Resumo Executivo e Encerramento) com corpo justificado
       const cleanParagraph = sanitizeTextForPdf(line.replace(/\*\*/g, ''));
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(10);
       doc.setTextColor(50, 60, 80);
       const splitLines = doc.splitTextToSize(cleanParagraph, contentWidth);
-      splitLines.forEach((pLine: string) => {
-        checkPageBreak(5.5);
-        doc.text(pLine, margin, yPos);
-        yPos += 5.5;
-      });
+      const blockHeight = splitLines.length * 5.5;
+      if (blockHeight <= pageHeight - 40) {
+        checkPageBreak(blockHeight);
+        doc.text(cleanParagraph, margin, yPos, { align: 'justify', maxWidth: contentWidth });
+        yPos += blockHeight;
+      } else {
+        splitLines.forEach((pLine: string) => {
+          checkPageBreak(5.5);
+          doc.text(pLine, margin, yPos);
+          yPos += 5.5;
+        });
+      }
     });
 
     // Numeração de páginas no rodapé
@@ -1371,7 +1383,7 @@ _Enviado via AGENDEI_`.trim();
           insideList = true;
         }
         const liContent = line.replace(/^[-*•]\s*/, '').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-        bodyHtml += `<li style="font-size: 11pt; color: #1e293b; margin-bottom: 5pt; line-height: 1.5;">${liContent}</li>\n`;
+        bodyHtml += `<li style="font-size: 11pt; color: #1e293b; margin-bottom: 5pt; line-height: 1.5; text-align: justify;">${liContent}</li>\n`;
         return;
       }
 

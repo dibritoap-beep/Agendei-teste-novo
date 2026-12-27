@@ -10,6 +10,8 @@ export interface Appointment {
   category?: 'Trabalho' | 'Pessoal' | 'Urgente' | 'Reunião' | string;
   potentialConflict?: boolean;
   hasReport?: boolean;
+  isEnded?: boolean;
+  endedAt?: string;
   reminders?: number[]; // Array of minutes before the event
   callAlert?: boolean;
 }
