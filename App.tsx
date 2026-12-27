@@ -20,7 +20,11 @@ import {
   sendTestPushNotification,
   parseAppointmentTimestamp,
   formatNormalizedTime,
-  ensureServerPushSubscription
+  ensureServerPushSubscription,
+  getNotificationPermissionState,
+  requestNotificationsOnFirstOpen,
+  requestNotificationsOnInstall,
+  type NotificationPermissionState
 } from './src/utils/pushNotifications';
 import { ThemeId, getSavedTheme, applyTheme } from './src/utils/theme';
 import { ThemeSelector } from './src/components/ThemeSelector';
@@ -291,6 +295,9 @@ const App: React.FC = () => {
       return false;
     }
   });
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermissionState>(() =>
+    getNotificationPermissionState()
+  );
 
   // Painel RARB Coding — Identificação, Licença e Suporte
   const [rarbDeviceId] = useState<string>(() => getOrCreateDeviceId());
@@ -427,8 +434,11 @@ const App: React.FC = () => {
     let cancelled = false;
 
     const ensurePushReady = async () => {
-      if (typeof window === 'undefined' || !('Notification' in window)) return;
-      if (Notification.permission === 'granted') {
+      const currentPerm = getNotificationPermissionState();
+      if (!cancelled) {
+        setNotificationPermission(currentPerm);
+      }
+      if (currentPerm === 'granted') {
         const ok = await ensureServerPushSubscription(rarbDeviceId);
         if (!cancelled) {
           setIsPushSubscribed(ok);
@@ -449,26 +459,23 @@ const App: React.FC = () => {
     ensurePushReady().catch(() => {});
 
     let gestureListenerAttached = false;
-    const tryPromptNotificationOnMountOrGesture = () => {
-      if (cancelled || typeof window === 'undefined' || !('Notification' in window)) return;
-      if (Notification.permission !== 'default') return;
+    const onFirstGesture = () => {
+      gestureListenerAttached = false;
+      if (cancelled || getNotificationPermissionState() !== 'default') return;
       registerPushNotifications(rarbDeviceId)
         .then((res) => {
-          if (!cancelled && res.success) {
-            setIsPushSubscribed(true);
-            syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+          if (!cancelled) {
+            setNotificationPermission(getNotificationPermissionState());
+            if (res.success) {
+              setIsPushSubscribed(true);
+              syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+            }
           }
         })
         .catch(() => {});
     };
 
-    const onFirstGesture = () => {
-      gestureListenerAttached = false;
-      tryPromptNotificationOnMountOrGesture();
-    };
-
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      tryPromptNotificationOnMountOrGesture();
+    if (getNotificationPermissionState() === 'default') {
       window.addEventListener('click', onFirstGesture, { once: true, capture: true });
       gestureListenerAttached = true;
     }
@@ -495,10 +502,15 @@ const App: React.FC = () => {
 
   const handleEnablePushNotifications = async () => {
     const res = await registerPushNotifications(rarbDeviceId);
+    const updatedPerm = getNotificationPermissionState();
+    setNotificationPermission(updatedPerm);
     if (res.success) {
       setIsPushSubscribed(true);
       await syncPushSchedule(appointmentsRef.current, rarbDeviceId);
       alert('Notificações no topo do celular ativadas com sucesso!');
+    } else if (updatedPerm === 'denied') {
+      setIsPushSubscribed(false);
+      alert('As notificações estão bloqueadas no navegador/celular. Toque no ícone de configurações ao lado do endereço do site (ou em Ajustes do celular > Notificações) e permita as notificações do Agendei.');
     } else {
       setIsPushSubscribed(false);
       alert(res.message || 'Não foi possível ativar as notificações.');
@@ -545,6 +557,13 @@ const App: React.FC = () => {
         // ignore storage errors
       }
       requestMicrophoneOnInstall();
+      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
+        setNotificationPermission(permission);
+        if (subscribed) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
+      });
     };
 
     window.addEventListener('beforeinstallprompt', handler);
@@ -553,12 +572,19 @@ const App: React.FC = () => {
       window.removeEventListener('beforeinstallprompt', handler);
       window.removeEventListener('appinstalled', handleInstalled);
     };
-  }, []);
+  }, [rarbDeviceId]);
 
   const handleInstallClick = async () => {
     const isIOS = detectIsIOS();
     if (isIOS) {
       requestMicrophoneOnInstall();
+      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
+        setNotificationPermission(permission);
+        if (subscribed) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
+      });
       setIsIOSModalOpen(true);
       return;
     }
@@ -583,8 +609,22 @@ const App: React.FC = () => {
       (window as any).__agendeiInstallPrompt = null;
       setInstallPromptEvent(null);
       requestMicrophoneOnInstall();
+      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
+        setNotificationPermission(permission);
+        if (subscribed) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
+      });
     } else {
       requestMicrophoneOnInstall();
+      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
+        setNotificationPermission(permission);
+        if (subscribed) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
+      });
       setIsAndroidModalOpen(true);
     }
   };
@@ -682,10 +722,19 @@ const App: React.FC = () => {
     }
   }, [reports]);
 
-  // Request microphone permission on first open / first install
+  // Request microphone and notification permissions on first open / first install
   useEffect(() => {
     requestMicrophoneOnFirstOpen().catch(() => {});
-  }, []);
+    requestNotificationsOnFirstOpen(rarbDeviceId)
+      .then(({ permission, subscribed }) => {
+        setNotificationPermission(permission);
+        if (subscribed) {
+          setIsPushSubscribed(true);
+          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, [rarbDeviceId]);
 
   // Check for reminders in foreground
   useEffect(() => {
@@ -2365,7 +2414,7 @@ _Enviado via AGENDEI_`.trim();
                     <p className="text-sm font-bold text-white uppercase">Notificações com App Fechado</p>
                     <p className="text-[10px] text-white/50 uppercase">Receba avisos de reuniões e ligações mesmo com celular bloqueado</p>
                   </div>
-                  {!isPushSubscribed ? (
+                  {(!isPushSubscribed || notificationPermission === 'denied') ? (
                     <button 
                       onClick={handleEnablePushNotifications} 
                       className="px-4 py-2 bg-[#FDD835] text-black text-[10px] font-black uppercase rounded-lg hover:scale-105 active:scale-95 transition-all shadow-md flex-shrink-0"
