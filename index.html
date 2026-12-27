@@ -6,8 +6,7 @@
     <meta name="theme-color" content="#0A1931">
     <meta name="description" content="Assistente de agendamento e transcrição de reuniões por voz com IA.">
     
-    <!-- PWA Web App Manifest -->
-    <link rel="manifest" href="/manifest.webmanifest">
+    <!-- PWA Web App Manifest (manifest.webmanifest é injetado automaticamente no build) -->
     <link rel="alternate" type="application/manifest+json" href="/manifest.json">
 
     <!-- PWA & Mobile Web App Meta -->
@@ -45,6 +44,124 @@
         window.addEventListener('appinstalled', function() {
           window.__agendeiInstallPrompt = null;
         });
+
+        var RECOVER_KEY = 'agendei_boot_recover_ts';
+        var RECOVER_SESSION_KEY = 'agendei_boot_recover_done';
+        window.__agendeiMounted = false;
+
+        function isRootEmpty() {
+          var r = document.getElementById('root');
+          return !r || r.children.length === 0;
+        }
+
+        function showManualRecovery() {
+          var r = document.getElementById('root');
+          if (!r || r.children.length > 0 || document.getElementById('agendei-boot-recovery')) return;
+          var wrap = document.createElement('div');
+          wrap.id = 'agendei-boot-recovery';
+          wrap.style.cssText = 'position:fixed;inset:0;background:#0A1931;color:#FFFFFF;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;z-index:9999;font-family:"Plus Jakarta Sans",sans-serif;';
+          wrap.innerHTML =
+            '<h1 style="color:#FFD700;font-size:22px;font-weight:800;margin:0 0 10px;">Atualização disponível</h1>' +
+            '<p style="color:#E2E8F0;font-size:14px;line-height:1.5;max-width:320px;margin:0 0 22px;">Toque no botão abaixo para carregar a versão mais recente do Agendei. Seus compromissos e registros continuam salvos.</p>' +
+            '<button id="agendei-boot-retry" type="button" style="padding:14px 28px;background:#FFD700;color:#000000;border:none;border-radius:12px;font-weight:900;font-size:13px;letter-spacing:0.06em;text-transform:uppercase;cursor:pointer;">Atualizar Agora</button>';
+          document.body.appendChild(wrap);
+          var btn = document.getElementById('agendei-boot-retry');
+          if (btn) {
+            btn.addEventListener('click', function() {
+              try { localStorage.removeItem(RECOVER_KEY); sessionStorage.removeItem(RECOVER_SESSION_KEY); } catch(e) {}
+              recoverApp(true);
+            });
+          }
+        }
+
+        function buildFreshUrl() {
+          try {
+            var u = new URL(window.location.href);
+            u.searchParams.set('_agendei_r', String(Date.now()));
+            return u.toString();
+          } catch(e) {
+            return '/?_agendei_r=' + Date.now();
+          }
+        }
+
+        function recoverApp(force) {
+          if (window.__agendeiMounted && !isRootEmpty()) return;
+          if (!force) {
+            try {
+              var last = Number(localStorage.getItem(RECOVER_KEY) || '0');
+              if (sessionStorage.getItem(RECOVER_SESSION_KEY) === '1' || (last && Date.now() - last < 20000)) {
+                showManualRecovery();
+                return;
+              }
+              localStorage.setItem(RECOVER_KEY, String(Date.now()));
+              sessionStorage.setItem(RECOVER_SESSION_KEY, '1');
+            } catch(e) {}
+          }
+
+          var tasks = [];
+          try {
+            if (typeof caches !== 'undefined' && caches.keys) {
+              tasks.push(
+                caches.keys().then(function(names) {
+                  return Promise.all(names.map(function(n) { return caches.delete(n); }));
+                }).catch(function() {})
+              );
+            }
+          } catch(e) {}
+          try {
+            if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function(regs) {
+                  return Promise.all(regs.map(function(reg) { return reg.unregister().catch(function() {}); }));
+                }).catch(function() {})
+              );
+            }
+          } catch(e) {}
+
+          var done = false;
+          function go() {
+            if (done) return;
+            done = true;
+            window.location.replace(buildFreshUrl());
+          }
+          setTimeout(go, 1500);
+          Promise.all(tasks).then(go, go);
+        }
+
+        window.__agendeiRecoverApp = recoverApp;
+
+        // Captura falhas de carregamento de módulos JS/CSS (inclusive quando CDN retorna text/html)
+        window.addEventListener('error', function(e) {
+          if (window.__agendeiMounted && !isRootEmpty()) return;
+          var target = e && e.target;
+          var isAssetTag = target && target !== window && (target.tagName === 'SCRIPT' || target.tagName === 'LINK');
+          var src = isAssetTag ? (target.src || target.href || '') : '';
+          var isAppBundle = isAssetTag && (src.indexOf('/assets/') !== -1 || src.indexOf('/index.') !== -1 || src.indexOf(window.location.origin) === 0);
+          var msg = (e && (e.message || (e.error && e.error.message))) ? String(e.message || e.error.message).toLowerCase() : '';
+          var isMimeOrChunk =
+            msg.indexOf('mime type') !== -1 ||
+            msg.indexOf('text/html') !== -1 ||
+            msg.indexOf('expected a javascript') !== -1 ||
+            msg.indexOf('module script') !== -1 ||
+            msg.indexOf('unexpected token \'<\'') !== -1 ||
+            msg.indexOf('importing a module script failed') !== -1 ||
+            msg.indexOf('failed to fetch dynamically imported module') !== -1;
+
+          if (isAppBundle || isMimeOrChunk) {
+            setTimeout(function() {
+              if (!window.__agendeiMounted && isRootEmpty()) {
+                recoverApp(false);
+              }
+            }, 250);
+          }
+        }, true);
+
+        // Watchdog independente de módulo: evita tela escura vazia se o bundle antigo travar
+        setTimeout(function() {
+          if (!window.__agendeiMounted && isRootEmpty()) {
+            recoverApp(false);
+          }
+        }, 6500);
       })();
     </script>
     <style>

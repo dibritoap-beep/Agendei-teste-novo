@@ -59,6 +59,74 @@ const isBenignViteError = (message: string, stack?: string) => {
     msgLower.includes('closed without opened')
   );
 };
+const isNonFatalBackgroundError = (message: string, stack?: string) => {
+  const combined = `${message || ''} ${stack || ''}`.toLowerCase();
+  return (
+    combined.includes('serviceworker') ||
+    combined.includes('service worker') ||
+    combined.includes('pushmanager') ||
+    combined.includes('push') ||
+    combined.includes('notification') ||
+    combined.includes('workbox') ||
+    combined.includes('bad-precaching-response') ||
+    combined.includes('aborterror') ||
+    combined.includes('notallowederror') ||
+    combined.includes('securityerror') ||
+    combined.includes('networkerror') ||
+    combined.includes('failed to fetch') ||
+    combined.includes('load failed') ||
+    combined.includes('firestore') ||
+    combined.includes('firebase') ||
+    combined.includes('resizeobserver') ||
+    combined.includes('script error')
+  );
+};
+// Auto-recover once if a stale cached module/chunk/SW fails to load after an update (preserves localStorage!)
+const STALE_MODULE_RELOAD_KEY = 'agendei_stale_module_reload_once';
+const isStaleAssetError = (message: string) => {
+  const lower = (message || '').toLowerCase();
+  return (
+    lower.includes('failed to fetch dynamically imported module') ||
+    lower.includes('importing a module script failed') ||
+    lower.includes('failed to load module script') ||
+    lower.includes('expected a javascript') ||
+    lower.includes('mime type') ||
+    lower.includes('chunkloaderror') ||
+    lower.includes('loading chunk') ||
+    lower.includes('loading css chunk') ||
+    lower.includes('unexpected token \'<\'') ||
+    lower.includes('bad-precaching-response') ||
+    lower.includes('error loading dynamically imported module')
+  );
+};
+const tryRecoverFromStaleModule = (message: string) => {
+  if (!isStaleAssetError(message)) return false;
+  try {
+    if (!sessionStorage.getItem(STALE_MODULE_RELOAD_KEY)) {
+      sessionStorage.setItem(STALE_MODULE_RELOAD_KEY, '1');
+      const reloadPage = () => window.location.reload();
+      const tasks: Promise<unknown>[] = [];
+      if (typeof caches !== 'undefined') {
+        tasks.push(
+          caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n)))).catch(() => {})
+        );
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        tasks.push(
+          navigator.serviceWorker
+            .getRegistrations()
+            .then((regs) => Promise.all(regs.map((r) => r.unregister().catch(() => false))))
+            .catch(() => {})
+        );
+      }
+      Promise.all(tasks).finally(reloadPage);
+      return true;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+};
 const showFatalError = (message: string, stack?: string) => {
   if (isBenignViteError(message, stack)) return;
   if (document.getElementById('fatal-error-overlay')) return;
@@ -78,27 +146,46 @@ const showFatalError = (message: string, stack?: string) => {
   document.body.appendChild(errDiv);
 };
 window.addEventListener('error', (event) => {
-  const msg = event.message || '';
+  const msg = event.message || event.error?.message || '';
   const stack = event.error?.stack || '';
   if (isBenignViteError(msg, stack)) {
     console.warn("Ignorando erro benigno do Vite WebSocket:", msg);
     return;
   }
+  if (tryRecoverFromStaleModule(msg)) {
+    return;
+  }
+  if (isNonFatalBackgroundError(msg, stack)) {
+    console.warn("Ignorando erro não fatal em segundo plano:", msg);
+    return;
+  }
   console.error("Erro Global:", event.error);
-  showFatalError(msg, stack);
+  if (rootElement.children.length === 0) {
+    showFatalError(msg, stack);
+  }
 });
 window.addEventListener('unhandledrejection', (event) => {
-  const reasonStr = event.reason?.stack || String(event.reason || '');
+  const reasonMsg = String(event.reason?.message || event.reason || '');
+  const reasonStr = event.reason?.stack || reasonMsg;
   if (isBenignViteError(reasonStr, reasonStr)) {
-    console.warn("Ignorando rejeição benigna do Vite WebSocket:", reasonStr);
+    console.warn("Ignorando rejeição benigna do Vite WebSocket:", reasonMsg);
+    return;
+  }
+  if (tryRecoverFromStaleModule(reasonMsg)) {
+    return;
+  }
+  if (isNonFatalBackgroundError(reasonMsg, reasonStr)) {
+    console.warn("Ignorando rejeição não fatal em segundo plano:", reasonMsg);
     return;
   }
   console.error("Rejeição não tratada:", event.reason);
-  showFatalError("Falha Assíncrona", reasonStr);
+  if (rootElement.children.length === 0) {
+    showFatalError("Falha Assíncrona", reasonStr);
+  }
 });
 // Direct mirror standalone redirect for executive phones
 try {
-  const isStandalone = typeof window !== 'undefined' && (window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone === true);
+  const isStandalone = typeof window !== 'undefined' && (window.matchMedia?.('(display-mode: standalone)')?.matches || (window.navigator as any)?.standalone === true);
   const savedMirrorId = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_standalone_mirror_id') : null;
   const isMirrorOnly = typeof localStorage !== 'undefined' ? localStorage.getItem('agendei_mirror_only_mode') === 'true' : false;
 
@@ -124,51 +211,51 @@ root.render(
     </ErrorBoundary>
   </React.StrictMode>
 );
-// Watchdog: If app doesn't mount in 6s, show recovery
+// Mark boot complete & clear recovery guards / cache-bust param once mounted
+const markBootHealthy = () => {
+  if (typeof window === 'undefined' || rootElement.children.length === 0) return;
+  (window as any).__agendeiMounted = true;
+  const recoveryOverlay = document.getElementById('agendei-boot-recovery');
+  if (recoveryOverlay) {
+    recoveryOverlay.remove();
+  }
+  try {
+    sessionStorage.removeItem(STALE_MODULE_RELOAD_KEY);
+    sessionStorage.removeItem('agendei_boot_recover_done');
+    localStorage.removeItem('agendei_boot_recover_ts');
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const currentUrl = new URL(window.location.href);
+    if (currentUrl.searchParams.has('_agendei_r')) {
+      currentUrl.searchParams.delete('_agendei_r');
+      window.history.replaceState({}, '', `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`);
+    }
+  } catch {
+    // ignore history errors
+  }
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(() => requestAnimationFrame(markBootHealthy));
+} else {
+  setTimeout(markBootHealthy, 50);
+}
+// Watchdog: If app somehow stays empty after 6s, show recovery
 window.onload = () => {
   setTimeout(() => {
     if (rootElement.children.length === 0) {
        console.warn("Watchdog iniciado: App parece travado.");
        showFatalError("O aplicativo está demorando muito para carregar.", "Watchdog Timeout");
+    } else {
+       markBootHealthy();
     }
   }, 6000);
 };
-// Auto-recover once if a stale cached module/chunk fails to load after an update
-const STALE_MODULE_RELOAD_KEY = 'agendei_stale_module_reload_once';
-const tryRecoverFromStaleModule = (message: string) => {
-  const lower = (message || '').toLowerCase();
-  const isStaleChunk =
-    lower.includes('failed to fetch dynamically imported module') ||
-    lower.includes('importing a module script failed') ||
-    lower.includes('chunkloaderror') ||
-    lower.includes('loading chunk');
-  if (!isStaleChunk) return false;
-  try {
-    if (!sessionStorage.getItem(STALE_MODULE_RELOAD_KEY)) {
-      sessionStorage.setItem(STALE_MODULE_RELOAD_KEY, '1');
-      const reloadPage = () => window.location.reload();
-      if (typeof caches !== 'undefined') {
-        caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n)))).finally(reloadPage);
-      } else {
-        reloadPage();
-      }
-      return true;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return false;
-};
-window.addEventListener('error', (event) => {
-  tryRecoverFromStaleModule(event.message || event.error?.message || '');
-});
-window.addEventListener('unhandledrejection', (event) => {
-  tryRecoverFromStaleModule(String(event.reason?.message || event.reason || ''));
-});
 // Service Worker Registration
 if (import.meta.env.DEV) {
   // Remove stale VitePWA dev-sw.js and poisoned legacy caches, and ensure clean /sw.js is registered for PWA installability & push
-  if ('serviceWorker' in navigator) {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     navigator.serviceWorker.getRegistrations().then((registrations) => {
       let hasCleanSw = false;
       registrations.forEach((reg) => {
@@ -196,19 +283,67 @@ if (import.meta.env.DEV) {
   }
 } else {
   const SW_REFRESH_RELOAD_KEY = 'agendei_sw_refresh_once';
-  const updateSW = registerSW({
-    onNeedRefresh() {
-      try {
-        if (!sessionStorage.getItem(SW_REFRESH_RELOAD_KEY)) {
-          sessionStorage.setItem(SW_REFRESH_RELOAD_KEY, '1');
-          updateSW(true);
-        }
-      } catch {
-        // ignore storage errors
+  const SW_REFRESH_TS_KEY = 'agendei_sw_refresh_ts';
+  const triggerOneTimeSwReload = () => {
+    try {
+      const last = Number(localStorage.getItem(SW_REFRESH_TS_KEY) || '0');
+      if (sessionStorage.getItem(SW_REFRESH_RELOAD_KEY) === '1' || (last && Date.now() - last < 20000)) {
+        return;
       }
-    },
-    onOfflineReady() {
-      console.log("App pronto para uso offline!");
-    },
-  });
+      sessionStorage.setItem(SW_REFRESH_RELOAD_KEY, '1');
+      localStorage.setItem(SW_REFRESH_TS_KEY, String(Date.now()));
+      window.location.reload();
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  try {
+    const hadController =
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      Boolean(navigator.serviceWorker.controller);
+
+    if (hadController && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        triggerOneTimeSwReload();
+      });
+    }
+
+    const updateSW = registerSW({
+      onRegisteredSW(_swUrl, registration) {
+        if (!registration) return;
+        const checkUpdate = () => {
+          registration.update().catch(() => {});
+        };
+        checkUpdate();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            checkUpdate();
+          }
+        });
+        window.addEventListener('pageshow', checkUpdate);
+        try {
+          sessionStorage.removeItem(SW_REFRESH_RELOAD_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      },
+      onNeedRefresh() {
+        try {
+          updateSW(true);
+        } catch {
+          triggerOneTimeSwReload();
+        }
+      },
+      onOfflineReady() {
+        console.log("App pronto para uso offline!");
+      },
+      onRegisterError(error) {
+        console.warn("Aviso ao registrar Service Worker:", error);
+      },
+    });
+  } catch (swErr) {
+    console.warn("Service Worker indisponível neste navegador:", swErr);
+  }
 }

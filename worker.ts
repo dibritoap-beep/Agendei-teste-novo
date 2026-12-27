@@ -806,6 +806,9 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
 }
 
 const getSchedulerStub = (env: WorkerEnv) => {
+  if (!env?.PUSH_SCHEDULER) {
+    throw new Error("Serviço de agendamento de notificações indisponível.");
+  }
   const id = env.PUSH_SCHEDULER.idFromName("agendei-global-push-v1");
   return env.PUSH_SCHEDULER.get(id);
 };
@@ -815,6 +818,12 @@ const forwardToScheduler = async (
   path: string,
   request?: Request
 ): Promise<Response> => {
+  if (!env?.PUSH_SCHEDULER) {
+    return jsonResponse(
+      { ok: false, error: "Serviço de agendamento de notificações indisponível." },
+      503
+    );
+  }
   const stub = getSchedulerStub(env);
   if (request) {
     const targetUrl = new URL(path, "https://push-scheduler.internal");
@@ -842,93 +851,113 @@ export default {
     const pathname = url.pathname;
     const method = request.method.toUpperCase();
 
-    if (pathname === "/api/analyze-meeting" || pathname === "/analyze-meeting") {
-      if (method === "OPTIONS") {
-        return handleAnalyzeMeetingOptions();
-      }
-      if (method === "POST") {
-        return handleAnalyzeMeetingRequest(request, env);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-vapid-public-key" || pathname === "/push-vapid-public-key") {
-      if (method === "GET") {
-        return forwardToScheduler(env, "/vapid-public-key", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-status" || pathname === "/push-status") {
-      if (method === "GET") {
-        return forwardToScheduler(env, "/status", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-subscribe" || pathname === "/push-subscribe") {
-      if (method === "POST") {
-        return forwardToScheduler(env, "/subscribe", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-schedule" || pathname === "/push-schedule") {
-      if (method === "POST") {
-        return forwardToScheduler(env, "/schedule", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-sync" || pathname === "/push-sync") {
-      if (method === "POST") {
-        return forwardToScheduler(env, "/sync", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (pathname === "/api/push-test" || pathname === "/push-test") {
-      if (method === "POST") {
-        return forwardToScheduler(env, "/test", request);
-      }
-      return jsonResponse({ error: "Método não permitido." }, 405);
-    }
-
-    if (
-      pathname === "/api/cron/check-reminders" ||
-      pathname === "/cron/check-reminders"
-    ) {
-      const configuredSecret = (env.CRON_SECRET || "").trim();
-      if (configuredSecret) {
-        const auth = request.headers.get("authorization") || "";
-        if (auth !== `Bearer ${configuredSecret}`) {
-          return jsonResponse({ error: "Não autorizado." }, 401);
+    try {
+      if (pathname === "/api/analyze-meeting" || pathname === "/analyze-meeting") {
+        if (method === "OPTIONS") {
+          return handleAnalyzeMeetingOptions();
         }
+        if (method === "POST") {
+          return handleAnalyzeMeetingRequest(request, env);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
       }
-      return forwardToScheduler(env, "/dispatch");
-    }
 
-    if (pathname === "/api/health" || pathname === "/health") {
-      return jsonResponse({
-        status: "ok",
-        runtime: "cloudflare-worker",
-        hasGeminiKey: Boolean(env?.GEMINI_API_KEY?.trim()),
-        hasPushScheduler: Boolean(env?.PUSH_SCHEDULER),
-      });
-    }
+      if (pathname === "/api/push-vapid-public-key" || pathname === "/push-vapid-public-key") {
+        if (method === "GET") {
+          return await forwardToScheduler(env, "/vapid-public-key", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
 
-    if (pathname.startsWith("/api/")) {
-      return jsonResponse({ error: "Rota de API não encontrada no Worker." }, 404);
+      if (pathname === "/api/push-status" || pathname === "/push-status") {
+        if (method === "GET") {
+          return await forwardToScheduler(env, "/status", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/push-subscribe" || pathname === "/push-subscribe") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/subscribe", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/push-schedule" || pathname === "/push-schedule") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/schedule", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/push-sync" || pathname === "/push-sync") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/sync", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/push-test" || pathname === "/push-test") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/test", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (
+        pathname === "/api/cron/check-reminders" ||
+        pathname === "/cron/check-reminders"
+      ) {
+        const configuredSecret = (env.CRON_SECRET || "").trim();
+        if (configuredSecret) {
+          const auth = request.headers.get("authorization") || "";
+          if (auth !== `Bearer ${configuredSecret}`) {
+            return jsonResponse({ error: "Não autorizado." }, 401);
+          }
+        }
+        return await forwardToScheduler(env, "/dispatch");
+      }
+
+      if (pathname === "/api/health" || pathname === "/health") {
+        return jsonResponse({
+          status: "ok",
+          runtime: "cloudflare-worker",
+          hasGeminiKey: Boolean(env?.GEMINI_API_KEY?.trim()),
+          hasPushScheduler: Boolean(env?.PUSH_SCHEDULER),
+        });
+      }
+
+      if (pathname.startsWith("/api/")) {
+        return jsonResponse({ error: "Rota de API não encontrada no Worker." }, 404);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro interno no servidor.";
+      return jsonResponse({ error: msg }, 500);
     }
 
     if (env?.ASSETS && typeof env.ASSETS.fetch === "function") {
-      const assetResponse = await env.ASSETS.fetch(request);
-      if (assetResponse.status !== 404) {
-        return assetResponse;
+      try {
+        const assetResponse = await env.ASSETS.fetch(request);
+        if (assetResponse.status !== 404) {
+          return assetResponse;
+        }
+      } catch {
+        // Fallback para index.html abaixo
       }
 
-      // Retorno SPA para a página inicial (index.html) em rotas do cliente
+      // Retorno SPA apenas para rotas de página (nunca retorna HTML para arquivos JS/CSS/imagens ausentes)
       if (method === "GET" || method === "HEAD") {
+        const isStaticAssetRequest =
+          pathname.startsWith("/assets/") ||
+          /\.(?:js|mjs|cjs|css|map|json|webmanifest|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|wasm)$/i.test(
+            pathname
+          );
+        if (isStaticAssetRequest) {
+          return new Response("Not Found", {
+            status: 404,
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
         const indexUrl = new URL("/index.html", url.origin);
         return env.ASSETS.fetch(
           new Request(indexUrl.toString(), {
@@ -937,13 +966,12 @@ export default {
           })
         );
       }
-      return assetResponse;
     }
 
     return new Response("Not Found", { status: 404 });
   },
 
   async scheduled(_controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(forwardToScheduler(env, "/dispatch"));
+    ctx.waitUntil(forwardToScheduler(env, "/dispatch").catch(() => undefined));
   },
 };

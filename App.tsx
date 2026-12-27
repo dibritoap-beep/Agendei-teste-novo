@@ -263,9 +263,14 @@ const App: React.FC = () => {
   );
   const [showInstallBanner, setShowInstallBanner] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as any).standalone === true;
+    let isStandalone = false;
+    try {
+      isStandalone =
+        window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
+        (window.navigator as any)?.standalone === true;
+    } catch {
+      isStandalone = false;
+    }
     let hasDismissed: string | null = null;
     try {
       hasDismissed = localStorage.getItem('agendavoz_install_dismissed');

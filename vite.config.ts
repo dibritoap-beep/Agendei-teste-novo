@@ -18,17 +18,8 @@ export default defineConfig(() => {
         tailwindcss(),
         VitePWA({
           registerType: 'autoUpdate',
-          includeAssets: [
-            'logo.svg',
-            'icon-192.png',
-            'icon-512.png',
-            'apple-touch-icon.png',
-            'favicon.png',
-            'favicon.ico',
-            'icon-512-maskable.png',
-            'manifest.json',
-            'sw-push.js'
-          ],
+          includeManifestIcons: false,
+          includeAssets: ['manifest.json'],
           manifest: {
             id: '/',
             name: "Agendei - Assistente Executivo",
@@ -69,8 +60,28 @@ export default defineConfig(() => {
             clientsClaim: true,
             importScripts: ['/sw-push.js'],
             globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-            navigateFallbackDenylist: [/^\/api\//, /^\/manifest\./, /^\/sw/],
+            globIgnores: ['server.cjs', 'server.cjs.map', '_routes.json', '_headers'],
+            navigateFallback: null,
             runtimeCaching: [
+              {
+                urlPattern: ({ request, url }) =>
+                  request.mode === 'navigate' &&
+                  !url.pathname.startsWith('/api/') &&
+                  !url.pathname.startsWith('/manifest.') &&
+                  !url.pathname.startsWith('/sw'),
+                handler: 'NetworkFirst',
+                options: {
+                  cacheName: 'agendei-pages',
+                  networkTimeoutSeconds: 4,
+                  cacheableResponse: {
+                    statuses: [0, 200]
+                  },
+                  expiration: {
+                    maxEntries: 10,
+                    maxAgeSeconds: 60 * 60 * 24 * 7
+                  }
+                }
+              },
               {
                 urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
                 handler: 'CacheFirst',

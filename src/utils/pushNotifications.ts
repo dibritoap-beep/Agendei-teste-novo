@@ -110,11 +110,15 @@ const NOTIF_GRANTED_WEB_KEY = 'agendei_notif_granted_web';
 const NOTIF_GRANTED_STANDALONE_KEY = 'agendei_notif_granted_standalone';
 
 const isStandalonePwa = (): boolean => {
-  if (typeof window === 'undefined') return false;
-  return (
-    window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
-    (window.navigator as any)?.standalone === true
-  );
+  try {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia?.('(display-mode: standalone)')?.matches === true ||
+      (window.navigator as any)?.standalone === true
+    );
+  } catch {
+    return false;
+  }
 };
 
 const getNotifPromptedKey = (): string =>
@@ -140,25 +144,37 @@ const safeNotifStorageSet = (key: string, value: string): void => {
 };
 
 export function getNotificationPermissionState(): NotificationPermissionState {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+  try {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      return 'unsupported';
+    }
+    const perm = Notification.permission;
+    if (perm === 'granted' || perm === 'denied' || perm === 'default') {
+      return perm;
+    }
+    return 'unsupported';
+  } catch {
     return 'unsupported';
   }
-  return Notification.permission;
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission> {
-  if (!('Notification' in window)) {
-    return 'denied';
-  }
-  if (Notification.permission === 'granted') {
-    safeNotifStorageSet(getNotifGrantedKey(), 'true');
-    return 'granted';
-  }
   try {
+    if (typeof window === 'undefined' || !('Notification' in window) || typeof Notification.requestPermission !== 'function') {
+      return 'denied';
+    }
+    if (Notification.permission === 'granted') {
+      safeNotifStorageSet(getNotifGrantedKey(), 'true');
+      return 'granted';
+    }
     const result = await new Promise<NotificationPermission>((resolve) => {
-      const maybePromise = Notification.requestPermission((cbPerm) => resolve(cbPerm));
-      if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
-        (maybePromise as Promise<NotificationPermission>).then(resolve).catch(() => resolve(Notification.permission));
+      try {
+        const maybePromise = Notification.requestPermission((cbPerm) => resolve(cbPerm));
+        if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
+          (maybePromise as Promise<NotificationPermission>).then(resolve).catch(() => resolve(getNotificationPermissionState() === 'granted' ? 'granted' : 'denied'));
+        }
+      } catch {
+        resolve('denied');
       }
     });
     if (result === 'granted') {
@@ -166,66 +182,74 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
     }
     return result;
   } catch {
-    return Notification.permission;
+    return 'denied';
   }
 }
 
 export async function requestNotificationsOnFirstOpen(
   deviceId?: string
 ): Promise<{ permission: NotificationPermissionState; subscribed: boolean }> {
-  const current = getNotificationPermissionState();
-  if (current === 'unsupported') {
-    return { permission: 'unsupported', subscribed: false };
-  }
-  if (typeof window === 'undefined' || hasAttemptedInitialNotifRequest) {
-    return { permission: current, subscribed: current === 'granted' && safeNotifStorageGet('agendei_push_subscribed') === 'true' };
-  }
-  hasAttemptedInitialNotifRequest = true;
+  try {
+    const current = getNotificationPermissionState();
+    if (current === 'unsupported') {
+      return { permission: 'unsupported', subscribed: false };
+    }
+    if (typeof window === 'undefined' || hasAttemptedInitialNotifRequest) {
+      return { permission: current, subscribed: current === 'granted' && safeNotifStorageGet('agendei_push_subscribed') === 'true' };
+    }
+    hasAttemptedInitialNotifRequest = true;
 
-  if (current === 'granted') {
-    safeNotifStorageSet(getNotifGrantedKey(), 'true');
-    const ok = deviceId ? await ensureServerPushSubscription(deviceId) : (await registerPushNotifications(deviceId)).success;
-    return { permission: 'granted', subscribed: ok };
-  }
-  if (current === 'denied') {
-    return { permission: 'denied', subscribed: false };
-  }
+    if (current === 'granted') {
+      safeNotifStorageSet(getNotifGrantedKey(), 'true');
+      const ok = deviceId ? await ensureServerPushSubscription(deviceId) : (await registerPushNotifications(deviceId)).success;
+      return { permission: 'granted', subscribed: ok };
+    }
+    if (current === 'denied') {
+      return { permission: 'denied', subscribed: false };
+    }
 
-  const promptedKey = getNotifPromptedKey();
-  if (safeNotifStorageGet(promptedKey) === 'true') {
-    return { permission: current, subscribed: false };
-  }
+    const promptedKey = getNotifPromptedKey();
+    if (safeNotifStorageGet(promptedKey) === 'true') {
+      return { permission: current, subscribed: false };
+    }
 
-  safeNotifStorageSet(promptedKey, 'true');
-  const res = await registerPushNotifications(deviceId);
-  return { permission: getNotificationPermissionState(), subscribed: res.success };
+    safeNotifStorageSet(promptedKey, 'true');
+    const res = await registerPushNotifications(deviceId);
+    return { permission: getNotificationPermissionState(), subscribed: res.success };
+  } catch {
+    return { permission: getNotificationPermissionState(), subscribed: false };
+  }
 }
 
 export function requestNotificationsOnInstall(
   deviceId?: string,
   onResult?: (result: { permission: NotificationPermissionState; subscribed: boolean }) => void
 ): void {
-  const current = getNotificationPermissionState();
-  if (current === 'unsupported') {
-    onResult?.({ permission: 'unsupported', subscribed: false });
-    return;
-  }
-  if (current === 'granted') {
-    safeNotifStorageSet(getNotifGrantedKey(), 'true');
-    void (deviceId ? ensureServerPushSubscription(deviceId) : registerPushNotifications(deviceId).then((r) => r.success))
-      .then((ok) => onResult?.({ permission: 'granted', subscribed: ok }))
-      .catch(() => onResult?.({ permission: 'granted', subscribed: false }));
-    return;
-  }
-  if (current === 'denied') {
-    onResult?.({ permission: 'denied', subscribed: false });
-    return;
-  }
+  try {
+    const current = getNotificationPermissionState();
+    if (current === 'unsupported') {
+      onResult?.({ permission: 'unsupported', subscribed: false });
+      return;
+    }
+    if (current === 'granted') {
+      safeNotifStorageSet(getNotifGrantedKey(), 'true');
+      void (deviceId ? ensureServerPushSubscription(deviceId) : registerPushNotifications(deviceId).then((r) => r.success))
+        .then((ok) => onResult?.({ permission: 'granted', subscribed: ok }))
+        .catch(() => onResult?.({ permission: 'granted', subscribed: false }));
+      return;
+    }
+    if (current === 'denied') {
+      onResult?.({ permission: 'denied', subscribed: false });
+      return;
+    }
 
-  safeNotifStorageSet(getNotifPromptedKey(), 'true');
-  void registerPushNotifications(deviceId)
-    .then((res) => onResult?.({ permission: getNotificationPermissionState(), subscribed: res.success }))
-    .catch(() => onResult?.({ permission: getNotificationPermissionState(), subscribed: false }));
+    safeNotifStorageSet(getNotifPromptedKey(), 'true');
+    void registerPushNotifications(deviceId)
+      .then((res) => onResult?.({ permission: getNotificationPermissionState(), subscribed: res.success }))
+      .catch(() => onResult?.({ permission: getNotificationPermissionState(), subscribed: false }));
+  } catch {
+    onResult?.({ permission: 'unsupported', subscribed: false });
+  }
 }
 
 export async function getActivePushSubscription(): Promise<PushSubscription | null> {
@@ -361,7 +385,8 @@ export function buildAppointmentPushItems(
   const items: ScheduledPushSyncItem[] = [];
 
   for (const app of appointments) {
-    if (!app || app.id.startsWith('feriado_') || app.category === 'Feriado') {
+    const safeId = app && typeof app.id === 'string' ? app.id : '';
+    if (!app || !safeId || safeId.startsWith('feriado_') || app.category === 'Feriado') {
       continue;
     }
     const appTimestamp = parseAppointmentTimestamp(app.date, app.time);
