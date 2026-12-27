@@ -58,7 +58,12 @@ export default {
       // Retorno SPA para a página inicial (index.html) em rotas do cliente
       if (method === "GET" || method === "HEAD") {
         const indexUrl = new URL("/index.html", url.origin);
-        return env.ASSETS.fetch(new Request(indexUrl.toString(), request));
+        return env.ASSETS.fetch(
+          new Request(indexUrl.toString(), {
+            method,
+            headers: request.headers,
+          })
+        );
       }
       return assetResponse;
     }
