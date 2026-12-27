@@ -119,6 +119,43 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
     const formalOpening = buildFormalOpening(activeAppointmentDate);
     const formalClosing = buildFormalClosing(resolvedClosingTime);
 
+    const extractInteractionText = (interaction: any): string => {
+      const direct = typeof interaction?.output_text === 'string' ? interaction.output_text.trim() : '';
+      if (direct) return direct;
+      if (Array.isArray(interaction?.steps)) {
+        const parts: string[] = [];
+        for (const step of interaction.steps) {
+          if (step?.type === 'model_output' && Array.isArray(step.content)) {
+            for (const block of step.content) {
+              if (block?.type === 'text' && typeof block.text === 'string') {
+                parts.push(block.text);
+              }
+            }
+          }
+        }
+        return parts.join('').trim();
+      }
+      return '';
+    };
+
+    const normalizeModelMarkdown = (raw: string): string => {
+      let out = (raw || '').trim();
+      if (out.startsWith('```')) {
+        out = out.replace(/^```(?:json|markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
+      }
+      if (out.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(out);
+          if (parsed && typeof parsed.markdownReport === 'string' && parsed.markdownReport.trim()) {
+            out = parsed.markdownReport.trim();
+          }
+        } catch {
+          // segue com texto bruto se não for JSON válido
+        }
+      }
+      return out;
+    };
+
     const contextInfo = `Compromisso: ${activeAppointmentTitle || 'Reunião Executiva'} | Data: ${formattedDate} | Início: ${formattedTime} | Encerramento: ${resolvedClosingTime} | Local: ${formattedLocation}`;
 
     const systemInstruction = `Você é a inteligência executiva do sistema "AGENDEI". Gere uma ata executiva RÁPIDA e SUCINTA em ${language || 'Português'} (PT-BR).
@@ -140,64 +177,97 @@ ${formalOpening}
 
 ${formalClosing}`;
 
-    const inputContent: any = cleanAudioBase64
-      ? [
-          {
-            type: 'audio',
-            mime_type: safeAudioMimeType,
-            data: cleanAudioBase64,
-          },
-          {
-            type: 'text',
-            text: `Contexto: ${contextInfo}\n${cleanTranscript ? `Notas complementares:\n"${cleanTranscript}"\n` : ''}Ouça o áudio desta reunião e gere a ata executiva sucinta no formato oficial.`,
-          },
-        ]
-      : `Contexto: ${contextInfo}\n\nNotas da reunião:\n"${cleanTranscript}"`;
+    const textOnlyInput = `Contexto: ${contextInfo}\n\nNotas da reunião:\n"${cleanTranscript || `Reunião do compromisso "${activeAppointmentTitle || 'Reunião Executiva'}" encerrada após gravação.`}"`;
 
-    if (wantsStream) {
-      let rawText = '';
-      let lastSentAt = 0;
-      let currentPercent = 25;
+    const buildInput = (includeAudio: boolean): any =>
+      includeAudio && cleanAudioBase64
+        ? [
+            {
+              type: 'audio',
+              mime_type: safeAudioMimeType,
+              data: cleanAudioBase64,
+            },
+            {
+              type: 'text',
+              text: `Contexto: ${contextInfo}\n${cleanTranscript ? `Notas complementares:\n"${cleanTranscript}"\n` : ''}Ouça o áudio desta reunião e gere a ata executiva sucinta no formato oficial.`,
+            },
+          ]
+        : textOnlyInput;
 
-      const streamIter = await Promise.race([
+    const runSingleTurn = async (includeAudio: boolean): Promise<string> => {
+      const interaction = await Promise.race([
         ai.interactions.create({
           model: 'gemini-3.5-flash-lite',
-          input: inputContent,
+          input: buildInput(includeAudio),
           system_instruction: systemInstruction,
           store: false,
-          stream: true,
           generation_config: {
             thinking_level: 'minimal',
           },
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Tempo limite excedido ao iniciar geração da ata.')), 25000)
+          setTimeout(() => reject(new Error('Tempo limite excedido ao gerar a ata.')), 25000)
         ),
       ]);
+      return normalizeModelMarkdown(extractInteractionText(interaction));
+    };
 
-      for await (const event of streamIter) {
-        if (clientClosed) break;
-        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
-          rawText += event.delta.text;
-          const now = Date.now();
-          if (now - lastSentAt >= 120) {
-            lastSentAt = now;
-            currentPercent = Math.min(92, Math.max(currentPercent + 4, Math.round(25 + Math.min(rawText.length, 600) / 9)));
-            const stage = rawText.includes('PRINCIPAIS ENCAMINHAMENTOS')
-              ? 'Organizando principais encaminhamentos...'
-              : 'Redigindo resumo executivo...';
-            sendSse({ type: 'progress', percent: currentPercent, stage });
+    if (wantsStream) {
+      let cleanOutput = '';
+      let lastSentAt = 0;
+      let currentPercent = 25;
+
+      try {
+        const streamIter = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            input: buildInput(true),
+            system_instruction: systemInstruction,
+            store: false,
+            stream: true,
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Tempo limite excedido ao iniciar geração da ata.')), 25000)
+          ),
+        ]);
+
+        let rawText = '';
+        for await (const event of streamIter) {
+          if (clientClosed) break;
+          if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+            rawText += event.delta.text;
+            const now = Date.now();
+            if (now - lastSentAt >= 120) {
+              lastSentAt = now;
+              currentPercent = Math.min(92, Math.max(currentPercent + 4, Math.round(25 + Math.min(rawText.length, 600) / 9)));
+              const stage = rawText.includes('PRINCIPAIS ENCAMINHAMENTOS')
+                ? 'Organizando principais encaminhamentos...'
+                : 'Redigindo resumo executivo...';
+              sendSse({ type: 'progress', percent: currentPercent, stage });
+            }
           }
         }
+        cleanOutput = normalizeModelMarkdown(rawText);
+      } catch (streamErr) {
+        if (clientClosed) return res.end();
+        console.warn('Stream failed, falling back to single-turn:', streamErr);
       }
 
       if (clientClosed) {
         return res.end();
       }
 
-      let cleanOutput = rawText.trim();
-      if (cleanOutput.startsWith('```')) {
-        cleanOutput = cleanOutput.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      // Fallback automático para chamada única (e sem áudio caso codec móvel falhe)
+      if (!cleanOutput) {
+        try {
+          sendSse({ type: 'progress', percent: 65, stage: 'Finalizando redação executiva...' });
+          cleanOutput = await runSingleTurn(false);
+        } catch (fallbackErr) {
+          console.error('Fallback single-turn failed:', fallbackErr);
+        }
       }
 
       if (!cleanOutput) {
@@ -220,35 +290,20 @@ ${formalClosing}`;
       return res.end();
     }
 
-    const interaction = await Promise.race([
-      ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        input: inputContent,
-        system_instruction: systemInstruction,
-        store: false,
-        generation_config: {
-          thinking_level: 'minimal',
-        },
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Tempo limite excedido ao gerar a ata.')), 25000)
-      ),
-    ]);
-
-    let text = (interaction?.output_text || '').trim();
-    if (text.startsWith('```')) {
-      text = text.replace(/^```(?:json|markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
+    let text = '';
+    try {
+      text = await runSingleTurn(true);
+    } catch (audioOrPrimaryErr) {
+      if (cleanAudioBase64) {
+        console.warn('Multimodal audio generation failed, retrying text context:', audioOrPrimaryErr);
+        text = await runSingleTurn(false);
+      } else {
+        throw audioOrPrimaryErr;
+      }
     }
 
-    if (text.startsWith('{')) {
-      try {
-        const jsonResponse = JSON.parse(text);
-        if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
-          text = jsonResponse.markdownReport.trim();
-        }
-      } catch {
-        // segue com texto bruto se não for JSON válido
-      }
+    if (!text && cleanAudioBase64) {
+      text = await runSingleTurn(false);
     }
 
     if (text) {
@@ -653,9 +708,10 @@ const dispatchDuePushes = async (): Promise<{ processed: number; sentNotificatio
 };
 
 // Background dispatcher loop: verifica a cada 5 segundos para disparar no horário exato programado
-setInterval(() => {
+const pushIntervalTimer = setInterval(() => {
   dispatchDuePushes().catch((err) => console.error("Push loop error:", err));
 }, 5000);
+pushIntervalTimer.unref?.();
 
 const handleGetVapidKey = (_req: express.Request, res: express.Response) => {
   res.json({ publicKey: vapidKeys.publicKey });

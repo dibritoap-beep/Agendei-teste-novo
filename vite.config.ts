@@ -69,6 +69,7 @@ export default defineConfig(() => {
             clientsClaim: true,
             importScripts: ['/sw-push.js'],
             globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+            navigateFallbackDenylist: [/^\/api\//, /^\/manifest\./, /^\/sw/],
             runtimeCaching: [
               {
                 urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

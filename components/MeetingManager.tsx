@@ -31,6 +31,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   const finalizeTimerRef = useRef<any>(null);
   const progressTickerRef = useRef<any>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -136,15 +137,23 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       audioChunksRef.current = [];
       recordedAudioRef.current = null;
 
-      let options: MediaRecorderOptions | undefined;
+      let mimeTypeOption: string | undefined;
       for (const candidate of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']) {
         if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(candidate)) {
-          options = { mimeType: candidate };
+          mimeTypeOption = candidate;
           break;
         }
       }
 
-      const recorder = options ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          ...(mimeTypeOption ? { mimeType: mimeTypeOption } : {}),
+          audioBitsPerSecond: 24000,
+        });
+      } catch {
+        recorder = mimeTypeOption ? new MediaRecorder(stream, { mimeType: mimeTypeOption }) : new MediaRecorder(stream);
+      }
       recorder.ondataavailable = (ev: BlobEvent) => {
         if (ev.data && ev.data.size > 0) {
           audioChunksRef.current.push(ev.data);
@@ -181,7 +190,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         }
         const mimeType = recorder.mimeType || 'audio/webm';
         const blob = new Blob(chunks, { type: mimeType });
-        if (blob.size < 256 || blob.size > 7 * 1024 * 1024) {
+        // Mantém abaixo do limite de payload de funções serverless (Vercel 4.5MB / Netlify 6MB)
+        if (blob.size < 256 || blob.size > 2.5 * 1024 * 1024) {
           resolve(recordedAudioRef.current);
           return;
         }
@@ -388,6 +398,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   };
 
   const cancelGeneration = () => {
+    userCancelledRef.current = true;
     clearProgressTicker();
     if (abortControllerRef.current) {
       try {
@@ -449,16 +460,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
 
     setGenerationPercent(16);
     setGenerationStage('Enviando anotações...');
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-    const timeoutId = setTimeout(() => {
-      try {
-        controller.abort(new Error('TIMEOUT'));
-      } catch {
-        // ignore abort error
-      }
-    }, 30000);
+    userCancelledRef.current = false;
 
     progressTickerRef.current = setInterval(() => {
       setGenerationPercent((prev) => (prev < 84 ? prev + 3 : prev));
@@ -466,7 +468,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
 
     const parseSsePayload = (rawText: string): string => {
       let parsedReport = '';
-      const blocks = rawText.split('\n\n');
+      const blocks = rawText.replace(/\r\n/g, '\n').split('\n\n');
       for (const rawBlock of blocks) {
         const trimmed = rawBlock.trim();
         if (!trimmed) continue;
@@ -495,7 +497,7 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
 
     try {
       const closingTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-      const requestBody = {
+      const baseRequestBody = {
         transcript: finalTranscript,
         audioBase64: capturedAudio?.base64 || '',
         audioMimeType: capturedAudio?.mimeType || '',
@@ -508,81 +510,120 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         closingTime,
       };
 
-      const fetchMinutes = async (useStream: boolean): Promise<string> => {
-        const response = await fetch('/api/analyze-meeting', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(useStream ? { Accept: 'text/event-stream' } : {}),
-          },
-          signal: controller.signal,
-          body: JSON.stringify({ ...requestBody, stream: useStream }),
-        });
-
-        if (!response.ok) {
-          let errMsg = "Não foi possível gerar o resumo executivo da ata.";
+      const fetchMinutes = async (useStream: boolean, omitAudio = false): Promise<string> => {
+        if (userCancelledRef.current) {
+          throw new Error('USER_CANCELLED');
+        }
+        const attemptController = new AbortController();
+        abortControllerRef.current = attemptController;
+        const timeoutMs = useStream ? 18000 : 25000;
+        const timeoutId = setTimeout(() => {
           try {
-            const errData = await response.json();
-            if (errData && errData.error) {
-              errMsg = errData.error;
-            }
-          } catch (_) {}
-          throw new Error(errMsg);
-        }
-
-        const contentType = (response.headers.get('content-type') || '').toLowerCase();
-        if (contentType.includes('text/event-stream')) {
-          if (response.body) {
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder('utf-8');
-            let buffer = '';
-            let streamedReport = '';
-
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-
-              const lastSep = buffer.lastIndexOf('\n\n');
-              if (lastSep !== -1) {
-                const readyChunk = buffer.slice(0, lastSep + 2);
-                buffer = buffer.slice(lastSep + 2);
-                const partialDone = parseSsePayload(readyChunk);
-                if (partialDone) streamedReport = partialDone;
-              }
-            }
-            if (buffer.trim()) {
-              const tailDone = parseSsePayload(buffer);
-              if (tailDone) streamedReport = tailDone;
-            }
-            return streamedReport;
+            attemptController.abort(new Error('TIMEOUT'));
+          } catch {
+            // ignore abort error
           }
-          const fullSseText = await response.text();
-          return parseSsePayload(fullSseText);
-        }
+        }, timeoutMs);
 
-        const result = await response.json();
-        setGenerationPercent(100);
-        setGenerationStage('Memória concluída!');
-        return (result.markdownReport || result.report || '').trim();
+        try {
+          const payloadBody = omitAudio
+            ? { ...baseRequestBody, audioBase64: '', audioMimeType: '', stream: useStream }
+            : { ...baseRequestBody, stream: useStream };
+
+          const response = await fetch('/api/analyze-meeting', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(useStream ? { Accept: 'text/event-stream' } : {}),
+            },
+            signal: attemptController.signal,
+            body: JSON.stringify(payloadBody),
+          });
+
+          if (!response.ok) {
+            let errMsg = "Não foi possível gerar o resumo executivo da ata.";
+            try {
+              const errData = await response.json();
+              if (errData && errData.error) {
+                errMsg = errData.error;
+              }
+            } catch (_) {}
+            throw new Error(errMsg);
+          }
+
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/event-stream')) {
+            if (response.body) {
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder('utf-8');
+              let buffer = '';
+              let streamedReport = '';
+
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+                const lastSep = buffer.lastIndexOf('\n\n');
+                if (lastSep !== -1) {
+                  const readyChunk = buffer.slice(0, lastSep + 2);
+                  buffer = buffer.slice(lastSep + 2);
+                  const partialDone = parseSsePayload(readyChunk);
+                  if (partialDone) streamedReport = partialDone;
+                }
+              }
+              if (buffer.trim()) {
+                const tailDone = parseSsePayload(buffer);
+                if (tailDone) streamedReport = tailDone;
+              }
+              return streamedReport;
+            }
+            const fullSseText = await response.text();
+            return parseSsePayload(fullSseText);
+          }
+
+          const result = await response.json();
+          setGenerationPercent(100);
+          setGenerationStage('Memória concluída!');
+          return (result.markdownReport || result.report || '').trim();
+        } finally {
+          clearTimeout(timeoutId);
+          if (abortControllerRef.current === attemptController) {
+            abortControllerRef.current = null;
+          }
+        }
       };
 
       let reportText = '';
+      let lastError: any = null;
+
+      // 1) Tenta SSE com progresso rápido; se oscilar/buffering em serverless ou proxy móvel, cai para JSON
       try {
-        reportText = await fetchMinutes(true);
-      } catch (streamErr: any) {
-        if (controller.signal.aborted) throw streamErr;
-        // Fallback automático em JSON caso o stream SSE oscile em rede móvel
+        reportText = await fetchMinutes(true, false);
+      } catch (err: any) {
+        if (userCancelledRef.current) throw err;
+        lastError = err;
+      }
+
+      // 2) Fallback automático em JSON (mantendo áudio se houver)
+      if (!reportText && !userCancelledRef.current) {
         setGenerationStage('Concluindo registro...');
-        reportText = await fetchMinutes(false);
+        try {
+          reportText = await fetchMinutes(false, false);
+        } catch (err: any) {
+          if (userCancelledRef.current) throw err;
+          lastError = err;
+        }
+      }
+
+      // 3) Se o upload de áudio falhou (ex.: limite de payload serverless 413/codec móvel), garante geração via contexto/texto
+      if (!reportText && baseRequestBody.audioBase64 && !userCancelledRef.current) {
+        setGenerationStage('Finalizando memória executiva...');
+        reportText = await fetchMinutes(false, true);
       }
 
       if (!reportText) {
-        reportText = await fetchMinutes(false);
-      }
-
-      if (!reportText) {
-        throw new Error("A IA não retornou o resumo executivo da ata. Tente novamente.");
+        throw lastError || new Error("A IA não retornou o resumo executivo da ata. Tente novamente.");
       }
 
       wasRecordingSessionRef.current = false;
@@ -594,8 +635,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       });
       setStatus(VoiceState.IDLE);
     } catch (error: any) {
-      const reasonMsg = String(controller.signal.reason?.message || error?.message || '');
-      if (reasonMsg === 'USER_CANCELLED') {
+      const reasonMsg = String(error?.message || '');
+      if (userCancelledRef.current || reasonMsg === 'USER_CANCELLED') {
         return;
       }
       console.error("Erro no processamento IA:", error);
@@ -606,11 +647,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       }
       setStatus(VoiceState.IDLE);
     } finally {
-      clearTimeout(timeoutId);
       clearProgressTicker();
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
-      }
+      abortControllerRef.current = null;
       isStoppingRef.current = false;
       isProcessingRef.current = false;
     }
