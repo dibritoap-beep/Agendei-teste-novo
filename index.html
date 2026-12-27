@@ -19,7 +19,7 @@
     
     <!-- Icons -->
     <link rel="icon" type="image/svg+xml" href="/logo.svg">
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon.ico">
+    <link rel="icon" type="image/x-icon" sizes="32x32" href="/favicon.ico">
     <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
     <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png">
@@ -37,6 +37,14 @@
             document.documentElement.setAttribute('data-theme', saved);
           }
         } catch(e) {}
+        window.__agendeiInstallPrompt = null;
+        window.addEventListener('beforeinstallprompt', function(e) {
+          e.preventDefault();
+          window.__agendeiInstallPrompt = e;
+        });
+        window.addEventListener('appinstalled', function() {
+          window.__agendeiInstallPrompt = null;
+        });
       })();
     </script>
     <style>

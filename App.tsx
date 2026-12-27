@@ -35,6 +35,7 @@ import {
 import { DayCardsFullscreenModal } from './src/components/DayCardsFullscreenModal';
 import { getAppointmentEndMs, getAppointmentStatusInfo } from './src/utils/appointmentStatus';
 import { formatMeetingMinutes } from './src/utils/minutesFormat';
+import { requestMicrophoneOnFirstOpen, requestMicrophoneOnInstall } from './src/utils/microphonePermission';
 
 const DEFAULT_REMINDERS: number[] = [1440, 120, 60];
 
@@ -92,7 +93,7 @@ const App: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [selectedReport, setSelectedReport] = useState<MeetingReport | null>(null);
   const [activeAppointmentId, setActiveAppointmentId] = useState<string | null>(null);
-  const [selectedLang, setSelectedLang] = useState(LANGUAGES[0]);
+  const selectedLang = LANGUAGES[0];
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
   const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
@@ -253,8 +254,22 @@ const App: React.FC = () => {
     alert(`Sincronização concluída! ${successCount} compromissos enviados.`);
   };
   const [incomingCall, setIncomingCall] = useState<{app: Appointment, timeStr: string} | null>(null);
-  const [installPromptEvent, setInstallPromptEvent] = useState<any>(null);
-  const [showInstallBanner, setShowInstallBanner] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] = useState<any>(() =>
+    typeof window !== 'undefined' ? (window as any).__agendeiInstallPrompt || null : null
+  );
+  const [showInstallBanner, setShowInstallBanner] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as any).standalone === true;
+    let hasDismissed: string | null = null;
+    try {
+      hasDismissed = localStorage.getItem('agendavoz_install_dismissed');
+    } catch {
+      // ignore storage errors
+    }
+    return !isStandalone && !hasDismissed;
+  });
   const [isIOSModalOpen, setIsIOSModalOpen] = useState(false);
   const [isAndroidModalOpen, setIsAndroidModalOpen] = useState(false);
   const [currentTheme, setCurrentTheme] = useState<ThemeId>(() => getSavedTheme());
@@ -472,64 +487,101 @@ const App: React.FC = () => {
     }
   };
 
+  const detectIsIOS = () => {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    const isTouchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+    return (/iPad|iPhone|iPod/.test(ua) || isTouchMac) && !(window as any).MSStream;
+  };
+
   useEffect(() => {
+    if ((window as any).__agendeiInstallPrompt) {
+      setInstallPromptEvent((window as any).__agendeiInstallPrompt);
+    }
+
     const handler = (e: any) => {
       e.preventDefault();
+      (window as any).__agendeiInstallPrompt = e;
       setInstallPromptEvent(e);
     };
+
+    const handleInstalled = () => {
+      (window as any).__agendeiInstallPrompt = null;
+      setInstallPromptEvent(null);
+      setShowInstallBanner(false);
+      setIsAndroidModalOpen(false);
+      setIsIOSModalOpen(false);
+      try {
+        localStorage.setItem('agendavoz_install_dismissed', 'true');
+      } catch {
+        // ignore storage errors
+      }
+      requestMicrophoneOnInstall();
+    };
+
     window.addEventListener('beforeinstallprompt', handler);
-    return () => window.removeEventListener('beforeinstallprompt', handler);
-  }, []);
-
-  useEffect(() => {
-    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || (window.navigator as any).standalone;
-    let hasDismissed: string | null = null;
-    try {
-      hasDismissed = localStorage.getItem('agendavoz_install_dismissed');
-    } catch {
-      // ignore storage errors
-    }
-
-    if (isMobile && !isStandalone && !hasDismissed) {
-      const timer = setTimeout(() => {
-        setShowInstallBanner(true);
-      }, 2000);
-      return () => clearTimeout(timer);
-    }
+    window.addEventListener('appinstalled', handleInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handler);
+      window.removeEventListener('appinstalled', handleInstalled);
+    };
   }, []);
 
   const handleInstallClick = async () => {
-    if (installPromptEvent) {
+    const isIOS = detectIsIOS();
+    if (isIOS) {
+      requestMicrophoneOnInstall();
+      setIsIOSModalOpen(true);
+      return;
+    }
+
+    const promptEvent = installPromptEvent || (window as any).__agendeiInstallPrompt;
+    if (promptEvent) {
       try {
-        await installPromptEvent.prompt();
-        const { outcome } = await installPromptEvent.userChoice;
+        await promptEvent.prompt();
+        const { outcome } = await promptEvent.userChoice;
         if (outcome === 'accepted') {
           setShowInstallBanner(false);
+          try {
+            localStorage.setItem('agendavoz_install_dismissed', 'true');
+          } catch {
+            // ignore storage errors
+          }
         }
       } catch (e) {
         console.error("Erro ao instalar:", e);
-        const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as any).MSStream;
-        if (isIOS) {
-          setIsIOSModalOpen(true);
-        } else {
-          setIsAndroidModalOpen(true);
-        }
-      }
-      setInstallPromptEvent(null);
-    } else {
-      const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as any).MSStream;
-      if (isIOS) {
-        setIsIOSModalOpen(true);
-      } else {
         setIsAndroidModalOpen(true);
+      }
+      (window as any).__agendeiInstallPrompt = null;
+      setInstallPromptEvent(null);
+      requestMicrophoneOnInstall();
+    } else {
+      requestMicrophoneOnInstall();
+      setIsAndroidModalOpen(true);
+    }
+  };
+
+  const handleOpenIOSShareForShortcut = async () => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Agendei',
+          text: 'Adicione o Agendei à Tela de Início para abrir como aplicativo.',
+          url: window.location.origin,
+        });
+      } catch {
+        // Usuário cancelou ou navegador bloqueou share
       }
     }
   };
 
   const dismissInstallBanner = () => {
     setShowInstallBanner(false);
-    localStorage.setItem('agendavoz_install_dismissed', 'true');
+    try {
+      localStorage.setItem('agendavoz_install_dismissed', 'true');
+    } catch {
+      // ignore storage errors
+    }
   };
 
   useEffect(() => {
@@ -601,6 +653,11 @@ const App: React.FC = () => {
       // ignore storage errors
     }
   }, [reports]);
+
+  // Request microphone permission on first open / first install
+  useEffect(() => {
+    requestMicrophoneOnFirstOpen().catch(() => {});
+  }, []);
 
   // Request notification permission and check for reminders
   useEffect(() => {
@@ -1658,29 +1715,6 @@ _Enviado via AGENDEI_`.trim();
         </div>
       )}
 
-      {showInstallBanner && (
-        <div className="fixed top-0 left-0 right-0 z-[2000] p-4 animate-in slide-in-from-top-full duration-500">
-          <div className="bg-[#112240] border-2 border-[#FDD835] rounded-2xl shadow-2xl p-4 flex items-center gap-4 relative max-w-2xl mx-auto">
-            <button onClick={dismissInstallBanner} className="absolute -top-2 -right-2 w-8 h-8 bg-[#1A2B4C] border border-[#233559] rounded-full flex items-center justify-center text-white hover:bg-red-500 hover:text-white transition-all shadow-md z-10">
-              <X size={16} />
-            </button>
-            <div className="flex-shrink-0 relative">
-              <img src="/logo.svg" alt="Logo" className="w-[52px] h-[52px] rounded-full border-2 border-[#FDD835] shadow-[0_0_15px_rgba(253,216,53,0.3)] object-cover bg-[#1A2B4C]" />
-              <div className="absolute -bottom-1 -right-1 w-5 h-5 bg-[#FDD835] rounded-full flex items-center justify-center border-2 border-[#112240]">
-                <Sparkles size={10} className="text-black" />
-              </div>
-            </div>
-            <div className="flex-1">
-              <h4 className="text-sm font-black text-white uppercase tracking-wider">Instalar Agendei</h4>
-              <p className="text-[10px] text-white/70 uppercase">Tenha acesso rápido direto na sua tela inicial.</p>
-            </div>
-            <button onClick={handleInstallClick} className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md">
-              Instalar
-            </button>
-          </div>
-        </div>
-      )}
-
       {isIOSModalOpen && (
         <div className="fixed inset-0 z-[3000] flex flex-col justify-end p-4 animate-in fade-in duration-300">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsIOSModalOpen(false)}></div>
@@ -1688,17 +1722,36 @@ _Enviado via AGENDEI_`.trim();
             <button onClick={() => setIsIOSModalOpen(false)} className="absolute top-4 right-4 text-white/50 hover:text-white">
               <X size={24} />
             </button>
-            <h3 className="text-xl font-black uppercase text-white mb-6 text-center">Instalar no iOS (iPhone)</h3>
+            <h3 className="text-xl font-black uppercase text-white mb-6 text-center">Atalho na Tela de Início (iOS)</h3>
             <div className="space-y-4 text-sm font-medium text-blue-100">
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
-                <span>Toque no botão de <strong>Compartilhar</strong> <Share2 size={16} className="inline mx-1 align-text-bottom" /> na barra do Safari.</span>
+                <span>Toque no botão de <strong>Compartilhar</strong> <Share2 size={16} className="inline mx-1 align-text-bottom" /> na barra do navegador (Safari).</span>
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
-                <span>Role para baixo e selecione <strong>"Adicionar à Tela de Início"</strong> <Plus size={16} className="inline mx-1 align-text-bottom" />.</span>
+                <span>Role para baixo e toque em <strong>"Adicionar à Tela de Início"</strong> <Plus size={16} className="inline mx-1 align-text-bottom" /> e depois em <strong>"Adicionar"</strong>.</span>
               </p>
-              <p className="text-[11px] text-white/60 text-center">O Agendei abrirá como app independente com sua logo oficial na tela.</p>
+              <p className="text-[11px] text-white/60 text-center">O Agendei funcionará como atalho independente com sua logo oficial na tela inicial do iPhone/iPad.</p>
+            </div>
+            <div className="mt-5 space-y-2.5">
+              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                <button
+                  type="button"
+                  onClick={handleOpenIOSShareForShortcut}
+                  className="w-full py-3 bg-[#1A2B4C] border border-[#FDD835]/60 text-[#FDD835] font-black uppercase text-xs tracking-wider rounded-xl shadow-md hover:bg-[#233559] active:scale-95 transition-all flex items-center justify-center gap-2"
+                >
+                  <Share2 size={15} />
+                  Abrir Compartilhar
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsIOSModalOpen(false)}
+                className="w-full py-3 bg-[#FDD835] text-black font-black uppercase text-xs tracking-wider rounded-xl shadow-lg hover:scale-[1.02] active:scale-95 transition-all"
+              >
+                Entendido
+              </button>
             </div>
           </div>
         </div>
@@ -1761,6 +1814,28 @@ _Enviado via AGENDEI_`.trim();
       )}
 
     <div className="min-h-screen flex flex-col pb-44 px-4 sm:px-6 md:px-8 max-w-2xl mx-auto w-full">
+      {showInstallBanner && (
+        <div className="pt-4 w-full animate-in slide-in-from-top-4 duration-500">
+          <div className="bg-[#112240] border-2 border-[#FDD835] rounded-2xl shadow-2xl p-4 flex items-center gap-4 relative w-full">
+            <button onClick={dismissInstallBanner} aria-label="Fechar aviso de instalação" className="absolute -top-2 -right-2 w-8 h-8 bg-[#1A2B4C] border border-[#233559] rounded-full flex items-center justify-center text-white hover:bg-red-500 hover:text-white transition-all shadow-md z-10">
+              <X size={16} />
+            </button>
+            <div className="flex-shrink-0 relative">
+              <img src="/logo.svg" alt="Logo" className="w-[52px] h-[52px] rounded-full border-2 border-[#FDD835] shadow-[0_0_15px_rgba(253,216,53,0.3)] object-cover bg-[#1A2B4C]" />
+              <div className="absolute -bottom-1 -right-1 w-5 h-5 bg-[#FDD835] rounded-full flex items-center justify-center border-2 border-[#112240]">
+                <Sparkles size={10} className="text-black" />
+              </div>
+            </div>
+            <div className="flex-1 min-w-0">
+              <h4 className="text-sm font-black text-white uppercase tracking-wider">Instalar Agendei</h4>
+              <p className="text-[10px] text-white/70 uppercase">Tenha acesso rápido direto na sua tela inicial.</p>
+            </div>
+            <button onClick={handleInstallClick} data-testid="top-install-button" className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md shrink-0">
+              Instalar
+            </button>
+          </div>
+        </div>
+      )}
       <header className="pt-8 pb-4 flex flex-col items-center relative w-full">
         <div className="mb-3 relative">
           <div className="w-[72px] h-[72px] bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full flex items-center justify-center text-white shadow-[0_0_20px_rgba(253,216,53,0.4)]">
@@ -2240,26 +2315,9 @@ _Enviado via AGENDEI_`.trim();
                     <button onClick={() => setIsSubscriptionModalOpen(true)} className="px-4 py-2 bg-[#FDD835] text-black text-[10px] font-black uppercase rounded-lg">Assinar</button>
                   )}
                 </div>
-             </div>
-
-             <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
-                <h3 className="text-[11px] font-black text-[#FDD835] uppercase mb-4 tracking-widest">Preferências</h3>
-                
-                <div className="flex justify-between items-center bg-[#112240] p-4 rounded-xl mb-3">
-                  <div>
-                    <p className="text-sm font-bold text-white uppercase">Idioma Base</p>
-                  </div>
-                  <select 
-                    value={selectedLang.id} 
-                    onChange={e => setSelectedLang(LANGUAGES.find(l => l.id === e.target.value) || LANGUAGES[0])}
-                    className="bg-[#0A1526] text-white text-xs p-2 uppercase font-bold tracking-widest rounded border border-[#233559]"
-                  >
-                    {LANGUAGES.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
-                  </select>
-                </div>
-             </div>
-             
-             <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
+              </div>
+              
+              <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
                 <ThemeSelector currentTheme={currentTheme} onSelectTheme={handleSelectTheme} />
              </div>
              

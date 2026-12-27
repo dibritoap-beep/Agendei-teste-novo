@@ -167,18 +167,22 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 // Service Worker Registration
 if (import.meta.env.DEV) {
-  // Remove stale VitePWA dev-sw.js and poisoned legacy caches so preview never loops or serves stale files
+  // Remove stale VitePWA dev-sw.js and poisoned legacy caches, and ensure clean /sw.js is registered for PWA installability & push
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.getRegistrations().then((registrations) => {
+      let hasCleanSw = false;
       registrations.forEach((reg) => {
         const scriptUrl = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
         if (scriptUrl.includes('dev-sw.js')) {
           reg.unregister().catch(() => {});
         } else if (scriptUrl.endsWith('/sw.js')) {
-          // Ensure previously cached /sw.js upgrades to the clean push-only version
+          hasCleanSw = true;
           reg.update().catch(() => {});
         }
       });
+      if (!hasCleanSw) {
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+      }
     }).catch(() => {});
   }
   if (typeof caches !== 'undefined') {

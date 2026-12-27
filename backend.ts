@@ -29,18 +29,6 @@ const formatDateBR = (dateStr?: string) => {
   return dateStr;
 };
 
-const formatDateExtensoBR = (dateStr?: string) => {
-  const baseDate =
-    dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
-      ? new Date(`${dateStr}T12:00:00`)
-      : new Date();
-  return baseDate.toLocaleDateString('pt-BR', {
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  });
-};
-
 // Helper handler: Analyze Meeting
 const handleAnalyzeMeeting = async (req: express.Request, res: express.Response) => {
   const {
@@ -51,20 +39,55 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
     activeAppointmentTime = '',
     activeAppointmentLocation = '',
     closingTime = '',
+    stream: requestStream = false,
   } = req.body || {};
 
-  const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
-  if (!cleanTranscript) {
+  const normalizedTranscript =
+    typeof transcript === 'string' ? transcript.replace(/\s+/g, ' ').trim() : '';
+  if (!normalizedTranscript) {
     return res.status(400).json({
       error: "Nenhum comentário ou nota foi informado para gerar a ata.",
     });
   }
+
+  // Limita excesso extremo para garantir resposta rápida mesmo em reuniões muito longas
+  const cleanTranscript =
+    normalizedTranscript.length > 24000
+      ? `${normalizedTranscript.slice(0, 12000)} [...] ${normalizedTranscript.slice(-11500)}`
+      : normalizedTranscript;
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return res.status(500).json({
       error: "Chave da API Gemini não configurada no servidor.",
     });
+  }
+
+  const wantsStream =
+    Boolean(requestStream) ||
+    String(req.headers.accept || '').toLowerCase().includes('text/event-stream');
+
+  const sendSse = (payload: Record<string, any>) => {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  if (wantsStream) {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    (res as any).flushHeaders?.();
+    sendSse({ type: 'progress', percent: 20, stage: 'Analisando pontos da reunião...' });
   }
 
   try {
@@ -74,6 +97,7 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
         headers: {
           'User-Agent': 'aistudio-build',
         },
+        timeout: 25000,
       },
     });
 
@@ -82,117 +106,137 @@ const handleAnalyzeMeeting = async (req: express.Request, res: express.Response)
       activeAppointmentTime ||
       new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
     const formattedLocation = activeAppointmentLocation?.trim() || 'Local não informado';
-    const fullDateExtenso = formatDateExtensoBR(activeAppointmentDate);
     const resolvedClosingTime = formatClosingTime(closingTime);
     const formalOpening = buildFormalOpening(activeAppointmentDate);
     const formalClosing = buildFormalClosing(resolvedClosingTime);
 
-    const contextInfo = `
-Compromisso: ${activeAppointmentTitle || 'Reunião Executiva'}
-Data: ${formattedDate}
-Horário de início: ${formattedTime}
-Horário de encerramento: ${resolvedClosingTime}
-Local: ${formattedLocation}
-Data por extenso: ${fullDateExtenso}
-`;
+    const contextInfo = `Compromisso: ${activeAppointmentTitle || 'Reunião Executiva'} | Data: ${formattedDate} | Início: ${formattedTime} | Encerramento: ${resolvedClosingTime} | Local: ${formattedLocation}`;
 
-    const requestPayload = {
-      model: "gemini-helium",
-      input: `Contexto do Compromisso:\n${contextInfo}\n\nComentário completo capturado na reunião (leia na íntegra para compreender tudo, mas NÃO transcreva nem repita o texto integral na ata):\n"${cleanTranscript}"`,
-      system_instruction: `Você é a inteligência executiva do sistema "AGENDEI", especializada em elaborar Atas Executivas sucintas em ${language || 'Português'}.
+    const systemInstruction = `Você é a inteligência executiva do sistema "AGENDEI". Gere uma ata executiva RÁPIDA e SUCINTA em ${language || 'Português'} (PT-BR).
 
-PRINCÍPIO FUNDAMENTAL (OBRIGATÓRIO):
-Você ouve e analisa o comentário inteiro para não perder nenhuma decisão relevante, mas deve construir APENAS um resumo executivo sucinto.
-- PROIBIDO fazer leitura na íntegra, transcrição literal, relato passo a passo de tudo o que foi falado ou reprodução de trechos longos da fala.
-- Elimine saudações, rodeios, repetições, exemplos secundários e comentários paralelos.
-- Sintetize exclusivamente: (1) o que foi discutido e (2) os principais encaminhamentos.
-
-FORMATO OFICIAL OBRIGATÓRIO (siga exatamente esta ordem, sem títulos extras acima da abertura e sem blocos extras após o encerramento):
+REGRAS OBRIGATÓRIAS:
+- Leia todo o comentário para não perder decisões, mas NÃO transcreva na íntegra e NÃO repita falas longas.
+- Elimine saudações, rodeios e repetições. Seja direto e objetivo.
+- Responda APENAS em Markdown limpo (sem bloco \`\`\` e sem JSON), seguindo exatamente esta estrutura:
 
 ${formalOpening}
 
 ### RESUMO EXECUTIVO
-[Redija em NO MÁXIMO 1 parágrafo curto (2 a 4 frases diretas) o que foi discutido e o alinhamento central da reunião.]
+[1 parágrafo curto (2 a 3 frases diretas) com o que foi discutido e a conclusão central.]
 
 ### PRINCIPAIS ENCAMINHAMENTOS
-* [Encaminhamento principal 1 — objetivo, curto, com responsável e prazo somente se mencionados]
-* [Encaminhamento principal 2 — objetivo, curto]
-(Liste apenas os encaminhamentos concretos e essenciais, no máximo 5 tópicos curtos. Caso não haja ações futuras explícitas, registre de 1 a 2 sínteses objetivas das definições do encontro.)
+* [Encaminhamento 1 — objetivo e curto]
+* [Encaminhamento 2 — objetivo e curto]
+(No máximo 5 tópicos curtos. Sem emojis, sem "DATA E HORÁRIO:", sem "PRESENTES:", sem "LOCAL E DATA:" e sem inventar dados.)
 
-${formalClosing}
+${formalClosing}`;
 
-DIRETRIZES ADICIONAIS:
-1. Idioma: Português do Brasil (PT-BR).
-2. A primeira linha da ata deve ser EXATAMENTE: "${formalOpening}"
-3. A última linha da ata deve ser EXATAMENTE: "${formalClosing}"
-4. Não inclua cabeçalhos extras como "DATA E HORÁRIO:", "PRESENTES:" ou "LOCAL E DATA:".
-5. Não utilize emojis para garantir compatibilidade perfeita na exportação em PDF e Word.
-6. Não invente nomes, datas, prazos ou decisões não mencionados no comentário ou no contexto.`,
-      store: false,
-      generation_config: {
-        thinking_level: "low" as const,
-      },
-      response_format: {
-        type: "text" as const,
-        mime_type: "application/json" as const,
-        schema: {
-          type: "object",
-          properties: {
-            markdownReport: {
-              type: "string",
-              description: "Ata executiva sucinta em Markdown com resumo do que foi discutido e principais encaminhamentos, sem transcrição na íntegra.",
-            },
+    const inputPrompt = `Contexto: ${contextInfo}\n\nNotas da reunião:\n"${cleanTranscript}"`;
+
+    if (wantsStream) {
+      let rawText = '';
+      let lastSentAt = 0;
+      let currentPercent = 25;
+
+      const streamIter = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          input: inputPrompt,
+          system_instruction: systemInstruction,
+          store: false,
+          stream: true,
+          generation_config: {
+            thinking_level: 'minimal',
           },
-          required: ["markdownReport"],
-        },
-      },
-    };
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Tempo limite excedido ao iniciar geração da ata.')), 25000)
+        ),
+      ]);
 
-    let interaction: any;
-    let lastErr: any;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        interaction = await ai.interactions.create(requestPayload);
-        break;
-      } catch (err: any) {
-        lastErr = err;
-        const status = err?.status || err?.statusCode;
-        if (attempt === 0 && (!status || status === 429 || status >= 500)) {
-          await new Promise((resolve) => setTimeout(resolve, 600));
-          continue;
+      for await (const event of streamIter) {
+        if (clientClosed) break;
+        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+          rawText += event.delta.text;
+          const now = Date.now();
+          if (now - lastSentAt >= 120) {
+            lastSentAt = now;
+            currentPercent = Math.min(92, Math.max(currentPercent + 4, Math.round(25 + Math.min(rawText.length, 600) / 9)));
+            const stage = rawText.includes('PRINCIPAIS ENCAMINHAMENTOS')
+              ? 'Organizando principais encaminhamentos...'
+              : 'Redigindo resumo executivo...';
+            sendSse({ type: 'progress', percent: currentPercent, stage });
+          }
         }
-        throw err;
       }
+
+      if (clientClosed) {
+        return res.end();
+      }
+
+      let cleanOutput = rawText.trim();
+      if (cleanOutput.startsWith('```')) {
+        cleanOutput = cleanOutput.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      }
+
+      if (!cleanOutput) {
+        sendSse({ type: 'error', error: 'Não foi possível gerar o resumo executivo da ata. Tente novamente.' });
+        return res.end();
+      }
+
+      sendSse({ type: 'progress', percent: 96, stage: 'Aplicando formato formal da ata...' });
+      const formattedReport = formatMeetingMinutes(cleanOutput, {
+        date: activeAppointmentDate,
+        closingTime: resolvedClosingTime,
+      });
+
+      sendSse({
+        type: 'done',
+        percent: 100,
+        stage: 'Memória concluída!',
+        markdownReport: formattedReport,
+      });
+      return res.end();
     }
 
-    if (!interaction && lastErr) {
-      throw lastErr;
-    }
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: inputPrompt,
+        system_instruction: systemInstruction,
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Tempo limite excedido ao gerar a ata.')), 25000)
+      ),
+    ]);
 
     let text = (interaction?.output_text || '').trim();
     if (text.startsWith('```')) {
       text = text.replace(/^```(?:json|markdown|md)?\s*/i, '').replace(/\s*```$/, '').trim();
     }
 
-    try {
-      const jsonResponse = JSON.parse(text);
-      if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
-        return res.json({
-          markdownReport: formatMeetingMinutes(jsonResponse.markdownReport.trim(), {
-            date: activeAppointmentDate,
-            closingTime: resolvedClosingTime,
-          }),
-        });
+    if (text.startsWith('{')) {
+      try {
+        const jsonResponse = JSON.parse(text);
+        if (jsonResponse && typeof jsonResponse.markdownReport === 'string' && jsonResponse.markdownReport.trim()) {
+          text = jsonResponse.markdownReport.trim();
+        }
+      } catch {
+        // segue com texto bruto se não for JSON válido
       }
-    } catch {
-      if (text && !text.startsWith('{') && (text.includes('#') || text.length > 40)) {
-        return res.json({
-          markdownReport: formatMeetingMinutes(text, {
-            date: activeAppointmentDate,
-            closingTime: resolvedClosingTime,
-          }),
-        });
-      }
+    }
+
+    if (text) {
+      return res.json({
+        markdownReport: formatMeetingMinutes(text, {
+          date: activeAppointmentDate,
+          closingTime: resolvedClosingTime,
+        }),
+      });
     }
 
     return res.status(502).json({
@@ -200,8 +244,13 @@ DIRETRIZES ADICIONAIS:
     });
   } catch (error: any) {
     console.error("Analyze Meeting Error:", error);
+    const errMessage = error?.message || "Erro ao processar a ata executiva no servidor.";
+    if (wantsStream && !res.writableEnded) {
+      sendSse({ type: 'error', error: errMessage });
+      return res.end();
+    }
     return res.status(502).json({
-      error: error?.message || "Erro ao processar a ata executiva no servidor.",
+      error: errMessage,
     });
   }
 };

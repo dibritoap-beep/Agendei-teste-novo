@@ -22,11 +22,15 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   const [isPaused, setIsPaused] = useState(false);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
+  const [generationPercent, setGenerationPercent] = useState(0);
+  const [generationStage, setGenerationStage] = useState('Preparando registro...');
   
   const intervalRef = useRef<any>(null);
   const recognitionRef = useRef<any>(null);
   const restartTimerRef = useRef<any>(null);
   const finalizeTimerRef = useRef<any>(null);
+  const progressTickerRef = useRef<any>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const transcriptRef = useRef('');
   const committedTranscriptRef = useRef('');
   const sessionTranscriptRef = useRef('');
@@ -37,6 +41,13 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
   const timerRef = useRef(0);
 
   const t = TRANSLATIONS[selectedLanguage.id] || TRANSLATIONS.pt;
+
+  const clearProgressTicker = () => {
+    if (progressTickerRef.current) {
+      clearInterval(progressTickerRef.current);
+      progressTickerRef.current = null;
+    }
+  };
 
   const clearTimers = () => {
     if (intervalRef.current) {
@@ -51,13 +62,25 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       clearTimeout(finalizeTimerRef.current);
       finalizeTimerRef.current = null;
     }
+    clearProgressTicker();
   };
 
   useEffect(() => {
+    isStoppingRef.current = false;
+    isProcessingRef.current = false;
+    isRecordingActiveRef.current = false;
     return () => {
       isRecordingActiveRef.current = false;
       isStoppingRef.current = true;
       clearTimers();
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort();
+        } catch {
+          // ignore abort errors on unmount
+        }
+        abortControllerRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort?.();
@@ -227,6 +250,23 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     }
   };
 
+  const cancelGeneration = () => {
+    clearProgressTicker();
+    if (abortControllerRef.current) {
+      try {
+        abortControllerRef.current.abort(new Error('USER_CANCELLED'));
+      } catch {
+        // ignore abort error
+      }
+      abortControllerRef.current = null;
+    }
+    isStoppingRef.current = false;
+    isProcessingRef.current = false;
+    setStatus(VoiceState.IDLE);
+    setGenerationPercent(0);
+    setMicError('Geração cancelada. Suas anotações foram mantidas abaixo.');
+  };
+
   const submitCapturedMeeting = async () => {
     if (isProcessingRef.current) return;
     isProcessingRef.current = true;
@@ -251,13 +291,33 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
     }
 
     setStatus(VoiceState.PROCESSING);
+    setGenerationPercent(12);
+    setGenerationStage('Enviando anotações...');
     setMicError(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const timeoutId = setTimeout(() => {
+      try {
+        controller.abort(new Error('TIMEOUT'));
+      } catch {
+        // ignore abort error
+      }
+    }, 30000);
+
+    progressTickerRef.current = setInterval(() => {
+      setGenerationPercent((prev) => (prev < 82 ? prev + 3 : prev));
+    }, 350);
 
     try {
       const closingTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
       const response = await fetch('/api/analyze-meeting', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        signal: controller.signal,
         body: JSON.stringify({
           transcript: finalTranscript,
           language: selectedLanguage.name || 'Português',
@@ -266,7 +326,8 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
           activeAppointmentDate: activeAppointment?.date || '',
           activeAppointmentTime: activeAppointment?.time || '',
           activeAppointmentLocation: activeAppointment?.location || '',
-          closingTime
+          closingTime,
+          stream: true,
         }),
       });
 
@@ -281,8 +342,64 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         throw new Error(errMsg);
       }
 
-      const result = await response.json();
-      const reportText = (result.markdownReport || result.report || '').trim();
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      let reportText = '';
+
+      if (contentType.includes('text/event-stream') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let sepIndex = buffer.indexOf('\n\n');
+          while (sepIndex !== -1) {
+            const rawEvent = buffer.slice(0, sepIndex).trim();
+            buffer = buffer.slice(sepIndex + 2);
+            sepIndex = buffer.indexOf('\n\n');
+
+            if (!rawEvent) continue;
+            const dataLine = rawEvent
+              .split('\n')
+              .find((line) => line.startsWith('data:'));
+            if (!dataLine) continue;
+
+            const payloadStr = dataLine.slice(5).trim();
+            if (!payloadStr) continue;
+
+            try {
+              const evt = JSON.parse(payloadStr);
+              if (evt.type === 'progress') {
+                if (typeof evt.percent === 'number') {
+                  setGenerationPercent((prev) => Math.max(prev, Math.min(99, evt.percent)));
+                }
+                if (typeof evt.stage === 'string' && evt.stage) {
+                  setGenerationStage(evt.stage);
+                }
+              } else if (evt.type === 'done') {
+                setGenerationPercent(100);
+                setGenerationStage(evt.stage || 'Memória concluída!');
+                reportText = (evt.markdownReport || evt.report || '').trim();
+              } else if (evt.type === 'error') {
+                throw new Error(evt.error || 'Erro ao gerar a ata executiva.');
+              }
+            } catch (parseErr: any) {
+              if (parseErr?.message && !String(parseErr.message).includes('JSON')) {
+                throw parseErr;
+              }
+            }
+          }
+        }
+      } else {
+        const result = await response.json();
+        setGenerationPercent(100);
+        setGenerationStage('Memória concluída!');
+        reportText = (result.markdownReport || result.report || '').trim();
+      }
+
       if (!reportText) {
         throw new Error("A IA não retornou o resumo executivo da ata. Tente novamente.");
       }
@@ -295,10 +412,23 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
       });
       setStatus(VoiceState.IDLE);
     } catch (error: any) {
+      const reasonMsg = String(controller.signal.reason?.message || error?.message || '');
+      if (reasonMsg === 'USER_CANCELLED') {
+        return;
+      }
       console.error("Erro no processamento IA:", error);
-      setMicError(error?.message || "Erro ao gerar o resumo executivo da ata. Seus comentários foram mantidos abaixo para tentar novamente.");
+      if (reasonMsg === 'TIMEOUT' || error?.name === 'AbortError') {
+        setMicError("A geração demorou mais que o esperado na conexão. Suas anotações foram preservadas abaixo para tentar novamente.");
+      } else {
+        setMicError(error?.message || "Erro ao gerar o resumo executivo da ata. Seus comentários foram mantidos abaixo para tentar novamente.");
+      }
       setStatus(VoiceState.IDLE);
     } finally {
+      clearTimeout(timeoutId);
+      clearProgressTicker();
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       isStoppingRef.current = false;
       isProcessingRef.current = false;
     }
@@ -522,12 +652,28 @@ const MeetingManager: React.FC<MeetingManagerProps> = ({ activeAppointment, onRe
         )}
 
         {status === VoiceState.PROCESSING && (
-          <div className="flex flex-col items-center py-10">
-            <div className="relative mb-8">
-               <Loader2 size={56} className="text-[#B8860B] animate-spin" />
-               <Sparkles size={20} className="text-[#B8860B] absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
+          <div className="flex flex-col items-center py-8 w-full max-w-sm mx-auto" data-testid="minutes-progress-panel">
+            <div className="relative mb-5">
+               <Loader2 size={52} className="text-[#B8860B] animate-spin" />
+               <Sparkles size={18} className="text-[#B8860B] absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
             </div>
-            <p className="text-[15px] font-black uppercase text-[#0A1931] tracking-[0.5em] animate-pulse">{t.redigindo}</p>
+            <p className="text-[14px] font-black uppercase text-[#0A1931] tracking-[0.35em] animate-pulse text-center mb-2">{t.redigindo}</p>
+            <p className="text-[11px] font-bold text-[#0A1931]/70 text-center mb-4" data-testid="minutes-progress-stage">
+              {generationStage} ({Math.min(100, Math.round(generationPercent))}%)
+            </p>
+            <div className="w-full h-2.5 bg-black/10 rounded-full overflow-hidden mb-5">
+              <div
+                className="h-full bg-[#B8860B] rounded-full transition-all duration-300 ease-out"
+                style={{ width: `${Math.max(8, Math.min(100, generationPercent))}%` }}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={cancelGeneration}
+              className="px-4 py-2 bg-black/5 hover:bg-black/10 text-[#0A1931]/70 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+            >
+              Cancelar
+            </button>
           </div>
         )}
 

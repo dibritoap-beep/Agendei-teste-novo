@@ -70,6 +70,16 @@ async function startServer() {
         return next();
       }
     });
+    app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res, next) => {
+      try {
+        const manifestPath = path.join(process.cwd(), 'public', 'manifest.json');
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(manifestPath);
+      } catch {
+        return next();
+      }
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
