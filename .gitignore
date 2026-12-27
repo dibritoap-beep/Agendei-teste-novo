@@ -29,3 +29,11 @@ firebase-blueprint.json
 
 # Runtime push store
 .data
+
+# Env & Cloudflare secrets/local cache
+.env
+.env.*
+!.env.example
+.dev.vars
+.wrangler
+

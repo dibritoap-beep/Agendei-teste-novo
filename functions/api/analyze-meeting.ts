@@ -80,15 +80,19 @@ const normalizeModelMarkdown = (raw: string): string => {
   return out;
 };
 
-export const onRequestOptions = async (): Promise<Response> => {
+export const handleAnalyzeMeetingOptions = async (): Promise<Response> => {
   return new Response(null, {
     status: 204,
     headers: CORS_HEADERS,
   });
 };
 
-export const onRequestPost = async (context: PagesContext): Promise<Response> => {
-  const { request, env } = context;
+export const onRequestOptions = handleAnalyzeMeetingOptions;
+
+export const handleAnalyzeMeetingRequest = async (
+  request: Request,
+  env: CloudflareEnv = {}
+): Promise<Response> => {
 
   let body: Record<string, any> = {};
   try {
@@ -378,3 +382,7 @@ ${formalClosing}`;
     );
   }
 };
+
+export const onRequestPost = async (context: PagesContext): Promise<Response> =>
+  handleAnalyzeMeetingRequest(context.request, context.env);
+
