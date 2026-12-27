@@ -4,9 +4,6 @@ import { Appointment } from '../types';
  * Utilitários para Web Push Notifications e Alarmes em Segundo Plano no AGENDEI
  */
 
-const DEFAULT_VAPID_PUBLIC =
-  'BIUatPKLDp5ebV9MQvxz1Ik4imaKcU6me0cRGO1EuzKGHtLa2ZZ-4PuKwCaKUAtosZTow8H7SMPWDhofsFDLJwE';
-
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding)
@@ -92,18 +89,15 @@ async function waitForActivatedRegistration(): Promise<ServiceWorkerRegistration
 }
 
 async function fetchVapidPublicKey(): Promise<string> {
-  try {
-    const keyRes = await fetch('/api/push-vapid-public-key', { cache: 'no-store' });
-    if (keyRes.ok) {
-      const data = await keyRes.json();
-      if (data && typeof data.publicKey === 'string' && data.publicKey.trim()) {
-        return data.publicKey.trim();
-      }
-    }
-  } catch (e) {
-    console.warn('Usando chave VAPID embutida padrão:', e);
+  const keyRes = await fetch('/api/push-vapid-public-key', { cache: 'no-store' });
+  if (!keyRes.ok) {
+    throw new Error('Servidor de notificações indisponível para fornecer a chave VAPID.');
   }
-  return DEFAULT_VAPID_PUBLIC;
+  const data = await keyRes.json();
+  if (!data || typeof data.publicKey !== 'string' || !data.publicKey.trim()) {
+    throw new Error('Chave VAPID pública ausente no servidor.');
+  }
+  return data.publicKey.trim();
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission> {
@@ -210,10 +204,11 @@ export async function ensureServerPushSubscription(deviceId: string): Promise<bo
     return false;
   }
 
+  let localSub: PushSubscription | null = null;
   try {
-    const [statusRes, localSub, serverKey] = await Promise.all([
+    localSub = await getActivePushSubscription();
+    const [statusRes, serverKey] = await Promise.all([
       fetch(`/api/push-status?deviceId=${encodeURIComponent(deviceId)}`, { cache: 'no-store' }),
-      getActivePushSubscription(),
       fetchVapidPublicKey(),
     ]);
     if (statusRes.ok && localSub) {
@@ -230,7 +225,8 @@ export async function ensureServerPushSubscription(deviceId: string): Promise<bo
       }
     }
   } catch {
-    // Segue para tentativa de registro completo
+    // Se o servidor estiver momentaneamente inacessível, preserva a assinatura local
+    return !!localSub;
   }
 
   const res = await registerPushNotifications(deviceId);
@@ -380,9 +376,15 @@ export async function sendTestPushNotification(
       body: JSON.stringify({ delaySeconds, callAlert, deviceId }),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        message: data.error || data.message || 'Não foi possível enviar a notificação de teste pelo servidor.',
+      };
+    }
     return {
-      success: !!data.success,
+      success: true,
       message: data.message || (callAlert ? 'Teste de chamada enviado!' : 'Notificação de teste enviada!'),
     };
   } catch (err: any) {

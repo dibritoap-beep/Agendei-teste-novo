@@ -41,6 +41,7 @@ interface ScheduledPushRow {
   id: string;
   device_id: string | null;
   target_timestamp: number;
+  next_attempt_at: number | null;
   title: string;
   body: string;
   call_alert: number;
@@ -55,9 +56,16 @@ interface VapidRow {
   private_key: string;
 }
 
+interface MetaRow {
+  key: string;
+  value: string;
+}
+
 const PUSH_RETRY_WINDOW_MS = 5 * 60 * 1000;
+const PUSH_RETRY_DELAY_MS = 30 * 1000;
 const PUSH_MAX_ATTEMPTS = 3;
 const DISPATCHED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_VAPID_SUBJECT = "mailto:contato@agendei.app";
 
 const jsonResponse = (body: Record<string, unknown>, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -80,6 +88,14 @@ const sanitizeDeviceId = (raw: unknown): string | null => {
   if (typeof raw !== "string") return null;
   const cleaned = raw.trim().slice(0, 120);
   return cleaned || null;
+};
+
+const resolveVapidSubject = (raw?: string): string => {
+  const candidate = (raw || "").trim();
+  if (candidate.startsWith("mailto:") || candidate.startsWith("https://")) {
+    return candidate;
+  }
+  return DEFAULT_VAPID_SUBJECT;
 };
 
 const isValidPushSubscription = (sub: unknown): sub is PushSubscription => {
@@ -126,6 +142,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
           id TEXT PRIMARY KEY,
           device_id TEXT,
           target_timestamp INTEGER NOT NULL,
+          next_attempt_at INTEGER,
           title TEXT NOT NULL,
           body TEXT NOT NULL,
           call_alert INTEGER NOT NULL DEFAULT 0,
@@ -138,20 +155,54 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
           id TEXT PRIMARY KEY,
           dispatched_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS push_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
       `);
+      // Migração segura caso a tabela tenha sido criada antes da coluna next_attempt_at
+      try {
+        this.ctx.storage.sql.exec(
+          "ALTER TABLE scheduled_pushes ADD COLUMN next_attempt_at INTEGER"
+        );
+      } catch {
+        // Coluna já existe
+      }
     });
   }
 
-  private async getVapidKeys(): Promise<VapidKeys> {
-    const subject = (this.env.VAPID_SUBJECT || "mailto:contato@agendei.app").trim();
+  private setMeta(key: string, value: string): void {
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO push_meta (key, value) VALUES (?, ?)",
+      key,
+      value.slice(0, 300)
+    );
+  }
+
+  private getMetaMap(): Record<string, string> {
+    const rows = this.ctx.storage.sql
+      .exec<MetaRow>("SELECT key, value FROM push_meta")
+      .toArray();
+    const map: Record<string, string> = {};
+    for (const row of rows) {
+      map[row.key] = row.value;
+    }
+    return map;
+  }
+
+  private async getVapidKeys(): Promise<{ keys: VapidKeys; source: "env" | "sqlite" }> {
+    const subject = resolveVapidSubject(this.env.VAPID_SUBJECT);
     const envPub = (this.env.VAPID_PUBLIC_KEY || "").trim();
     const envPriv = (this.env.VAPID_PRIVATE_KEY || "").trim();
 
     if (envPub && envPriv) {
       return {
-        subject,
-        publicKey: envPub,
-        privateKey: envPriv,
+        source: "env",
+        keys: {
+          subject,
+          publicKey: envPub,
+          privateKey: envPriv,
+        },
       };
     }
 
@@ -161,9 +212,12 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
 
     if (existing.length > 0 && existing[0].public_key && existing[0].private_key) {
       return {
-        subject,
-        publicKey: existing[0].public_key,
-        privateKey: existing[0].private_key,
+        source: "sqlite",
+        keys: {
+          subject,
+          publicKey: existing[0].public_key,
+          privateKey: existing[0].private_key,
+        },
       };
     }
 
@@ -185,21 +239,24 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
     );
 
     return {
-      subject,
-      publicKey,
-      privateKey,
+      source: "sqlite",
+      keys: {
+        subject,
+        publicKey,
+        privateKey,
+      },
     };
   }
 
   private async scheduleNextAlarm(): Promise<void> {
     const rows = this.ctx.storage.sql
       .exec<{ next_ts: number | null }>(
-        "SELECT MIN(target_timestamp) AS next_ts FROM scheduled_pushes"
+        "SELECT MIN(COALESCE(next_attempt_at, target_timestamp)) AS next_ts FROM scheduled_pushes"
       )
       .toArray();
     const nextTs = rows[0]?.next_ts;
     if (typeof nextTs === "number" && Number.isFinite(nextTs)) {
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 250, nextTs));
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, nextTs));
     } else {
       await this.ctx.storage.deleteAlarm();
     }
@@ -262,7 +319,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
     subscription: PushSubscription,
     payloadObj: Record<string, unknown>,
     vapidKeys: VapidKeys
-  ): Promise<{ ok: boolean; status: number; dead: boolean }> {
+  ): Promise<{ ok: boolean; status: number; dead: boolean; error?: string }> {
     const message: PushMessage = {
       data: JSON.stringify(payloadObj),
       options: {
@@ -274,10 +331,19 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
     const requestInit = await buildPushPayload(message, subscription, vapidKeys);
     const response = await fetch(subscription.endpoint, requestInit);
     if (response.status === 404 || response.status === 410) {
-      return { ok: false, status: response.status, dead: true };
+      return { ok: false, status: response.status, dead: true, error: `HTTP ${response.status} (expirada)` };
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 140);
+      return {
+        ok: false,
+        status: response.status,
+        dead: false,
+        error: detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`,
+      };
     }
     return {
-      ok: response.ok,
+      ok: true,
       status: response.status,
       dead: false,
     };
@@ -289,12 +355,13 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
     remainingScheduled: number;
   }> {
     const now = Date.now();
+    this.setMeta("last_dispatch_at", String(now));
     const cutoff = now - DISPATCHED_RETENTION_MS;
     this.ctx.storage.sql.exec("DELETE FROM dispatched_ids WHERE dispatched_at < ?", cutoff);
 
     const dueItems = this.ctx.storage.sql
       .exec<ScheduledPushRow>(
-        "SELECT id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts FROM scheduled_pushes WHERE target_timestamp <= ? ORDER BY target_timestamp ASC",
+        "SELECT id, device_id, target_timestamp, next_attempt_at, title, body, call_alert, appointment_id, kind, tag, attempts FROM scheduled_pushes WHERE COALESCE(next_attempt_at, target_timestamp) <= ? ORDER BY target_timestamp ASC",
         now
       )
       .toArray();
@@ -311,7 +378,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       };
     }
 
-    const vapidKeys = await this.getVapidKeys();
+    const { keys: vapidKeys } = await this.getVapidKeys();
     let processedCount = 0;
     let sentNotifications = 0;
 
@@ -329,7 +396,15 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
               now
             );
           }
+          this.setMeta("last_push_error", "Sem assinatura push salva para este aparelho.");
           processedCount++;
+        } else {
+          // Evita alarme em loop contínuo enquanto aguarda assinatura do aparelho
+          this.ctx.storage.sql.exec(
+            "UPDATE scheduled_pushes SET next_attempt_at = ? WHERE id = ?",
+            now + PUSH_RETRY_DELAY_MS,
+            item.id
+          );
         }
         continue;
       }
@@ -362,19 +437,26 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
 
         try {
           const result = await this.sendEncryptedPush(sub, payloadObj, vapidKeys);
+          this.setMeta("last_push_status", String(result.status));
           if (result.dead) {
             this.ctx.storage.sql.exec(
               "DELETE FROM push_subscriptions WHERE endpoint = ?",
               target.endpoint
             );
+            this.setMeta("last_push_error", result.error || "Assinatura expirada");
           } else if (result.ok) {
             sentNotifications++;
             deliveredToAny = true;
+            this.setMeta("last_sent_at", String(now));
+            this.setMeta("last_push_error", "");
           } else {
             hadTransientFailure = true;
+            this.setMeta("last_push_error", result.error || `HTTP ${result.status}`);
           }
-        } catch {
+        } catch (err) {
           hadTransientFailure = true;
+          const msg = err instanceof Error ? err.message : "Erro ao enviar push";
+          this.setMeta("last_push_error", msg.slice(0, 180));
         }
       }
 
@@ -386,9 +468,9 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         ageMs <= PUSH_RETRY_WINDOW_MS
       ) {
         this.ctx.storage.sql.exec(
-          "UPDATE scheduled_pushes SET attempts = ?, target_timestamp = ? WHERE id = ?",
+          "UPDATE scheduled_pushes SET attempts = ?, next_attempt_at = ? WHERE id = ?",
           nextAttempts,
-          now + 15000,
+          now + PUSH_RETRY_DELAY_MS,
           item.id
         );
       } else {
@@ -427,12 +509,14 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
     const method = request.method.toUpperCase();
 
     if (pathname === "/vapid-public-key" && method === "GET") {
-      const keys = await this.getVapidKeys();
+      const { keys } = await this.getVapidKeys();
       return jsonResponse({ publicKey: keys.publicKey || "" });
     }
 
     if (pathname === "/status" && method === "GET") {
       const deviceId = sanitizeDeviceId(url.searchParams.get("deviceId"));
+      const { keys: vapidKeys, source: vapidSource } = await this.getVapidKeys();
+      const meta = this.getMetaMap();
       const totalSubs = this.ctx.storage.sql
         .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM push_subscriptions")
         .toArray();
@@ -454,12 +538,21 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         : this.ctx.storage.sql
             .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
             .toArray();
+      const nextAlarm = await this.ctx.storage.getAlarm();
 
       return jsonResponse({
         ok: true,
+        runtime: "cloudflare-worker",
         subscriptions: subsForDevice[0]?.cnt || 0,
         totalSubscriptions: totalSubs[0]?.cnt || 0,
         scheduledCount: scheduledForDevice[0]?.cnt || 0,
+        nextAlarmAt: typeof nextAlarm === "number" ? nextAlarm : null,
+        vapidSource,
+        vapidPublicKeyPrefix: vapidKeys.publicKey.slice(0, 12),
+        lastDispatchAt: meta.last_dispatch_at ? Number(meta.last_dispatch_at) : null,
+        lastSentAt: meta.last_sent_at ? Number(meta.last_sent_at) : null,
+        lastPushStatus: meta.last_push_status ? Number(meta.last_push_status) : null,
+        lastPushError: meta.last_push_error || null,
       });
     }
 
@@ -476,6 +569,8 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       }
 
       this.upsertSubscription(body.subscription, sanitizeDeviceId(body.deviceId));
+      // Se havia algum aviso pendente aguardando assinatura dentro da janela de 5 min, envia agora
+      await this.dispatchDue();
       const totalSubs = this.ctx.storage.sql
         .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM push_subscriptions")
         .toArray();
@@ -510,7 +605,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       }
 
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, next_attempt_at, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0)",
         itemId,
         sanitizeDeviceId(body.deviceId),
         Math.round(ts),
@@ -574,7 +669,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         if (dispatchedSet.has(itemId)) continue;
 
         this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, next_attempt_at, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0)",
           itemId,
           cleanDeviceId,
           Math.round(ts),
@@ -610,6 +705,17 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       }
 
       const cleanDeviceId = sanitizeDeviceId(body.deviceId);
+      const targets = this.getTargetSubscriptions(cleanDeviceId);
+      if (targets.length === 0) {
+        return jsonResponse(
+          {
+            success: false,
+            error: "Nenhuma assinatura push salva no servidor para este aparelho. Permita as notificações e tente novamente.",
+          },
+          400
+        );
+      }
+
       const callAlert = Boolean(body.callAlert);
       const delayNum = Math.max(0, Math.min(300, Number(body.delaySeconds) || 0));
       const notifTitle = String(
@@ -626,7 +732,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         const testId = `test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const targetTimestamp = Date.now() + delayNum * 1000;
         this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, NULL, 'test', ?, 0)",
+          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, next_attempt_at, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, 'test', ?, 0)",
           testId,
           cleanDeviceId,
           targetTimestamp,
@@ -643,8 +749,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         });
       }
 
-      const targets = this.getTargetSubscriptions(cleanDeviceId);
-      const vapidKeys = await this.getVapidKeys();
+      const { keys: vapidKeys } = await this.getVapidKeys();
       const payloadObj = {
         title: notifTitle,
         body: notifBody,
@@ -656,24 +761,33 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       };
 
       let sent = 0;
+      let lastError: string | null = null;
       for (const target of targets) {
         try {
           const sub = JSON.parse(target.subscription_json) as PushSubscription;
           const result = await this.sendEncryptedPush(sub, payloadObj, vapidKeys);
+          this.setMeta("last_push_status", String(result.status));
           if (result.dead) {
             this.ctx.storage.sql.exec(
               "DELETE FROM push_subscriptions WHERE endpoint = ?",
               target.endpoint
             );
+            lastError = result.error || "Assinatura expirada";
           } else if (result.ok) {
             sent++;
+            this.setMeta("last_sent_at", String(Date.now()));
+            this.setMeta("last_push_error", "");
+          } else {
+            lastError = result.error || `HTTP ${result.status}`;
+            this.setMeta("last_push_error", lastError);
           }
-        } catch {
-          // ignore individual failure
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : "Erro ao enviar teste";
+          this.setMeta("last_push_error", lastError.slice(0, 180));
         }
       }
 
-      return jsonResponse({ success: true, sent });
+      return jsonResponse({ success: sent > 0, sent, error: sent > 0 ? null : lastError });
     }
 
     if (pathname === "/dispatch") {
@@ -706,12 +820,16 @@ const forwardToScheduler = async (
     const targetUrl = new URL(path, "https://push-scheduler.internal");
     const originalUrl = new URL(request.url);
     targetUrl.search = originalUrl.search;
+    const method = request.method.toUpperCase();
+    const isRead = method === "GET" || method === "HEAD";
+    const bodyText = isRead ? undefined : await request.text();
     return stub.fetch(
       new Request(targetUrl.toString(), {
-        method: request.method,
-        headers: request.headers,
-        body:
-          request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        method,
+        headers: isRead
+          ? undefined
+          : { "Content-Type": request.headers.get("Content-Type") || "application/json" },
+        body: bodyText,
       })
     );
   }
