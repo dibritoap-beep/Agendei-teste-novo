@@ -93,7 +93,7 @@ async function waitForActivatedRegistration(): Promise<ServiceWorkerRegistration
 
 async function fetchVapidPublicKey(): Promise<string> {
   try {
-    const keyRes = await fetch('/api/push-vapid-public-key');
+    const keyRes = await fetch('/api/push-vapid-public-key', { cache: 'no-store' });
     if (keyRes.ok) {
       const data = await keyRes.json();
       if (data && typeof data.publicKey === 'string' && data.publicKey.trim()) {
@@ -113,7 +113,16 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
   if (Notification.permission === 'granted') {
     return 'granted';
   }
-  return await Notification.requestPermission();
+  try {
+    return await new Promise<NotificationPermission>((resolve) => {
+      const maybePromise = Notification.requestPermission((cbPerm) => resolve(cbPerm));
+      if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
+        (maybePromise as Promise<NotificationPermission>).then(resolve).catch(() => resolve(Notification.permission));
+      }
+    });
+  } catch {
+    return Notification.permission;
+  }
 }
 
 export async function getActivePushSubscription(): Promise<PushSubscription | null> {
@@ -202,15 +211,22 @@ export async function ensureServerPushSubscription(deviceId: string): Promise<bo
   }
 
   try {
-    const statusRes = await fetch(`/api/push-status?deviceId=${encodeURIComponent(deviceId)}`);
-    if (statusRes.ok) {
+    const [statusRes, localSub, serverKey] = await Promise.all([
+      fetch(`/api/push-status?deviceId=${encodeURIComponent(deviceId)}`, { cache: 'no-store' }),
+      getActivePushSubscription(),
+      fetchVapidPublicKey(),
+    ]);
+    if (statusRes.ok && localSub) {
       const status = await statusRes.json();
-      if (status && status.subscriptions > 0) {
-        const localSub = await getActivePushSubscription();
-        if (localSub) {
-          localStorage.setItem('agendei_push_subscribed', 'true');
-          return true;
-        }
+      const expectedKeyBytes = urlBase64ToUint8Array(serverKey);
+      const currentKeyBytes = localSub.options?.applicationServerKey
+        ? new Uint8Array(localSub.options.applicationServerKey)
+        : null;
+      const keyMatches = !!currentKeyBytes && uint8ArraysEqual(currentKeyBytes, expectedKeyBytes);
+
+      if (status && status.subscriptions > 0 && keyMatches) {
+        localStorage.setItem('agendei_push_subscribed', 'true');
+        return true;
       }
     }
   } catch {
@@ -252,7 +268,7 @@ export function buildAppointmentPushItems(
     const descPart = app.description ? ` • ${app.description}` : '';
 
     // 1. Notificação obrigatória NO HORÁRIO PROGRAMADO do compromisso
-    if (appTimestamp > now - 30_000) {
+    if (appTimestamp > now - 90_000) {
       items.push({
         id: `${deviceId}::${app.id}::at_time::${app.date}_${normalizedTime}`,
         targetTimestamp: appTimestamp,
@@ -270,7 +286,7 @@ export function buildAppointmentPushItems(
     for (const reminderMinutes of reminders) {
       if (![1440, 120, 60].includes(reminderMinutes)) continue;
       const targetTimestamp = appTimestamp - reminderMinutes * 60000;
-      if (targetTimestamp <= now - 30_000) continue;
+      if (targetTimestamp <= now - 90_000) continue;
 
       const timeStr =
         reminderMinutes === 1440

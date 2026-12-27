@@ -448,6 +448,31 @@ const App: React.FC = () => {
 
     ensurePushReady().catch(() => {});
 
+    let gestureListenerAttached = false;
+    const tryPromptNotificationOnMountOrGesture = () => {
+      if (cancelled || typeof window === 'undefined' || !('Notification' in window)) return;
+      if (Notification.permission !== 'default') return;
+      registerPushNotifications(rarbDeviceId)
+        .then((res) => {
+          if (!cancelled && res.success) {
+            setIsPushSubscribed(true);
+            syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+
+    const onFirstGesture = () => {
+      gestureListenerAttached = false;
+      tryPromptNotificationOnMountOrGesture();
+    };
+
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+      tryPromptNotificationOnMountOrGesture();
+      window.addEventListener('click', onFirstGesture, { once: true, capture: true });
+      gestureListenerAttached = true;
+    }
+
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         ensurePushReady().catch(() => {});
@@ -457,6 +482,9 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (gestureListenerAttached) {
+        window.removeEventListener('click', onFirstGesture, { capture: true });
+      }
     };
   }, [rarbDeviceId]);
 
@@ -659,19 +687,8 @@ const App: React.FC = () => {
     requestMicrophoneOnFirstOpen().catch(() => {});
   }, []);
 
-  // Request notification permission and check for reminders
+  // Check for reminders in foreground
   useEffect(() => {
-    if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission()
-        .then((permission) => {
-          if (permission === 'granted') {
-            return registerPushNotifications(rarbDeviceId).then((res) => {
-              if (res.success) setIsPushSubscribed(true);
-            });
-          }
-        })
-        .catch(() => {});
-    }
 
     const playNotificationSound = () => {
       try {

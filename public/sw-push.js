@@ -46,7 +46,52 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(data.title, notificationOptions)
+    self.registration.showNotification(data.title, notificationOptions).catch(() =>
+      self.registration.showNotification(data.title, {
+        body: data.body,
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
+        tag: uniqueTag,
+        data: notificationOptions.data
+      })
+    )
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        let applicationServerKey = event.oldSubscription?.options?.applicationServerKey;
+        if (!applicationServerKey) {
+          const keyRes = await fetch('/api/push-vapid-public-key', { cache: 'no-store' });
+          if (keyRes.ok) {
+            const keyData = await keyRes.json();
+            if (keyData?.publicKey) {
+              const base64 = (keyData.publicKey + '='.repeat((4 - (keyData.publicKey.length % 4)) % 4))
+                .replace(/-/g, '+')
+                .replace(/_/g, '/');
+              const raw = atob(base64);
+              const bytes = new Uint8Array(raw.length);
+              for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+              applicationServerKey = bytes;
+            }
+          }
+        }
+        if (!applicationServerKey) return;
+        const newSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey
+        });
+        await fetch('/api/push-subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subscription: newSub.toJSON ? newSub.toJSON() : newSub })
+        });
+      } catch (err) {
+        console.warn('Falha ao renovar assinatura Push em segundo plano:', err);
+      }
+    })()
   );
 });
 

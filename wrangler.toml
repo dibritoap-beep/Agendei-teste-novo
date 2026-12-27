@@ -9,4 +9,15 @@ workers_dev = true
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/analyze-meeting", "/health"]
+run_worker_first = ["/api/*", "/analyze-meeting", "/health", "/push-*", "/cron/*"]
+
+[[durable_objects.bindings]]
+name = "PUSH_SCHEDULER"
+class_name = "PushSchedulerDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushSchedulerDO"]
+
+[triggers]
+crons = ["* * * * *"]

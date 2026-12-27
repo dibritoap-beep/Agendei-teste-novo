@@ -1,4 +1,17 @@
 import {
+  DurableObject,
+  type DurableObjectNamespace,
+  type DurableObjectState,
+  type ExecutionContext,
+  type ScheduledController,
+} from "cloudflare:workers";
+import {
+  buildPushPayload,
+  type PushMessage,
+  type PushSubscription,
+  type VapidKeys,
+} from "@block65/webcrypto-web-push";
+import {
   handleAnalyzeMeetingOptions,
   handleAnalyzeMeetingRequest,
 } from "./functions/api/analyze-meeting";
@@ -9,8 +22,42 @@ interface AssetsBinding {
 
 export interface WorkerEnv {
   GEMINI_API_KEY?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
+  CRON_SECRET?: string;
   ASSETS?: AssetsBinding;
+  PUSH_SCHEDULER: DurableObjectNamespace;
 }
+
+interface SubscriptionRow {
+  endpoint: string;
+  device_id: string | null;
+  subscription_json: string;
+  updated_at: number;
+}
+
+interface ScheduledPushRow {
+  id: string;
+  device_id: string | null;
+  target_timestamp: number;
+  title: string;
+  body: string;
+  call_alert: number;
+  appointment_id: string | null;
+  kind: string;
+  tag: string | null;
+  attempts: number;
+}
+
+interface VapidRow {
+  public_key: string;
+  private_key: string;
+}
+
+const PUSH_RETRY_WINDOW_MS = 5 * 60 * 1000;
+const PUSH_MAX_ATTEMPTS = 3;
+const DISPATCHED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const jsonResponse = (body: Record<string, unknown>, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -20,6 +67,656 @@ const jsonResponse = (body: Record<string, unknown>, status = 200): Response =>
       "Cache-Control": "no-store",
     },
   });
+
+const toBase64Url = (bytes: Uint8Array): string => {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+};
+
+const sanitizeDeviceId = (raw: unknown): string | null => {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().slice(0, 120);
+  return cleaned || null;
+};
+
+const isValidPushSubscription = (sub: unknown): sub is PushSubscription => {
+  if (!sub || typeof sub !== "object") return false;
+  const candidate = sub as Record<string, unknown>;
+  if (typeof candidate.endpoint !== "string" || candidate.endpoint.length > 2048) {
+    return false;
+  }
+  try {
+    const parsedUrl = new URL(candidate.endpoint);
+    if (parsedUrl.protocol !== "https:") return false;
+  } catch {
+    return false;
+  }
+  const keys = candidate.keys as Record<string, unknown> | undefined;
+  return (
+    !!keys &&
+    typeof keys.p256dh === "string" &&
+    keys.p256dh.length > 10 &&
+    keys.p256dh.length < 512 &&
+    typeof keys.auth === "string" &&
+    keys.auth.length > 6 &&
+    keys.auth.length < 256
+  );
+};
+
+export class PushSchedulerDO extends DurableObject<WorkerEnv> {
+  constructor(ctx: DurableObjectState, env: WorkerEnv) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS vapid_config (
+          id INTEGER PRIMARY KEY,
+          public_key TEXT NOT NULL,
+          private_key TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+          endpoint TEXT PRIMARY KEY,
+          device_id TEXT,
+          subscription_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS scheduled_pushes (
+          id TEXT PRIMARY KEY,
+          device_id TEXT,
+          target_timestamp INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          call_alert INTEGER NOT NULL DEFAULT 0,
+          appointment_id TEXT,
+          kind TEXT NOT NULL DEFAULT 'at_time',
+          tag TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS dispatched_ids (
+          id TEXT PRIMARY KEY,
+          dispatched_at INTEGER NOT NULL
+        );
+      `);
+    });
+  }
+
+  private async getVapidKeys(): Promise<VapidKeys> {
+    const subject = (this.env.VAPID_SUBJECT || "mailto:contato@agendei.app").trim();
+    const envPub = (this.env.VAPID_PUBLIC_KEY || "").trim();
+    const envPriv = (this.env.VAPID_PRIVATE_KEY || "").trim();
+
+    if (envPub && envPriv) {
+      return {
+        subject,
+        publicKey: envPub,
+        privateKey: envPriv,
+      };
+    }
+
+    const existing = this.ctx.storage.sql
+      .exec<VapidRow>("SELECT public_key, private_key FROM vapid_config WHERE id = 1")
+      .toArray();
+
+    if (existing.length > 0 && existing[0].public_key && existing[0].private_key) {
+      return {
+        subject,
+        publicKey: existing[0].public_key,
+        privateKey: existing[0].private_key,
+      };
+    }
+
+    const keyPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"]
+    )) as CryptoKeyPair;
+
+    const rawPublic = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
+    const jwkPrivate = (await crypto.subtle.exportKey("jwk", keyPair.privateKey)) as JsonWebKey;
+    const publicKey = toBase64Url(rawPublic);
+    const privateKey = String(jwkPrivate.d || "");
+
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO vapid_config (id, public_key, private_key) VALUES (1, ?, ?)",
+      publicKey,
+      privateKey
+    );
+
+    return {
+      subject,
+      publicKey,
+      privateKey,
+    };
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec<{ next_ts: number | null }>(
+        "SELECT MIN(target_timestamp) AS next_ts FROM scheduled_pushes"
+      )
+      .toArray();
+    const nextTs = rows[0]?.next_ts;
+    if (typeof nextTs === "number" && Number.isFinite(nextTs)) {
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 250, nextTs));
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  private getTargetSubscriptions(deviceId: string | null): SubscriptionRow[] {
+    if (deviceId) {
+      const matching = this.ctx.storage.sql
+        .exec<SubscriptionRow>(
+          "SELECT endpoint, device_id, subscription_json, updated_at FROM push_subscriptions WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+      if (matching.length > 0) return matching;
+
+      return this.ctx.storage.sql
+        .exec<SubscriptionRow>(
+          "SELECT endpoint, device_id, subscription_json, updated_at FROM push_subscriptions WHERE device_id IS NULL OR device_id = ''"
+        )
+        .toArray();
+    }
+
+    return this.ctx.storage.sql
+      .exec<SubscriptionRow>(
+        "SELECT endpoint, device_id, subscription_json, updated_at FROM push_subscriptions"
+      )
+      .toArray();
+  }
+
+  private upsertSubscription(subscription: PushSubscription, deviceId: string | null): void {
+    const now = Date.now();
+    const existing = this.ctx.storage.sql
+      .exec<{ device_id: string | null }>(
+        "SELECT device_id FROM push_subscriptions WHERE endpoint = ?",
+        subscription.endpoint
+      )
+      .toArray();
+
+    const resolvedDeviceId = deviceId || existing[0]?.device_id || null;
+    const normalizedSub: PushSubscription = {
+      endpoint: subscription.endpoint,
+      expirationTime:
+        typeof subscription.expirationTime === "number" ? subscription.expirationTime : null,
+      keys: {
+        auth: subscription.keys.auth,
+        p256dh: subscription.keys.p256dh,
+      },
+    };
+
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO push_subscriptions (endpoint, device_id, subscription_json, updated_at) VALUES (?, ?, ?, ?)",
+      normalizedSub.endpoint,
+      resolvedDeviceId,
+      JSON.stringify(normalizedSub),
+      now
+    );
+  }
+
+  private async sendEncryptedPush(
+    subscription: PushSubscription,
+    payloadObj: Record<string, unknown>,
+    vapidKeys: VapidKeys
+  ): Promise<{ ok: boolean; status: number; dead: boolean }> {
+    const message: PushMessage = {
+      data: JSON.stringify(payloadObj),
+      options: {
+        ttl: 3600,
+        urgency: "high",
+      },
+    };
+
+    const requestInit = await buildPushPayload(message, subscription, vapidKeys);
+    const response = await fetch(subscription.endpoint, requestInit);
+    if (response.status === 404 || response.status === 410) {
+      return { ok: false, status: response.status, dead: true };
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      dead: false,
+    };
+  }
+
+  private async dispatchDue(): Promise<{
+    processed: number;
+    sentNotifications: number;
+    remainingScheduled: number;
+  }> {
+    const now = Date.now();
+    const cutoff = now - DISPATCHED_RETENTION_MS;
+    this.ctx.storage.sql.exec("DELETE FROM dispatched_ids WHERE dispatched_at < ?", cutoff);
+
+    const dueItems = this.ctx.storage.sql
+      .exec<ScheduledPushRow>(
+        "SELECT id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts FROM scheduled_pushes WHERE target_timestamp <= ? ORDER BY target_timestamp ASC",
+        now
+      )
+      .toArray();
+
+    if (dueItems.length === 0) {
+      await this.scheduleNextAlarm();
+      const rem = this.ctx.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
+        .toArray();
+      return {
+        processed: 0,
+        sentNotifications: 0,
+        remainingScheduled: rem[0]?.cnt || 0,
+      };
+    }
+
+    const vapidKeys = await this.getVapidKeys();
+    let processedCount = 0;
+    let sentNotifications = 0;
+
+    for (const item of dueItems) {
+      const ageMs = now - item.target_timestamp;
+      const targets = this.getTargetSubscriptions(item.device_id);
+
+      if (targets.length === 0) {
+        if (ageMs > PUSH_RETRY_WINDOW_MS) {
+          this.ctx.storage.sql.exec("DELETE FROM scheduled_pushes WHERE id = ?", item.id);
+          if (item.kind !== "test") {
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO dispatched_ids (id, dispatched_at) VALUES (?, ?)",
+              item.id,
+              now
+            );
+          }
+          processedCount++;
+        }
+        continue;
+      }
+
+      const payloadObj = {
+        title: item.title,
+        body: item.body,
+        callAlert: Boolean(item.call_alert),
+        appointmentId: item.appointment_id || undefined,
+        kind: item.kind || "at_time",
+        tag: item.tag || undefined,
+        timestamp: now,
+        url: item.call_alert ? `/?call=true&title=${encodeURIComponent(item.title)}` : "/",
+      };
+
+      let deliveredToAny = false;
+      let hadTransientFailure = false;
+
+      for (const target of targets) {
+        let sub: PushSubscription;
+        try {
+          sub = JSON.parse(target.subscription_json) as PushSubscription;
+        } catch {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?",
+            target.endpoint
+          );
+          continue;
+        }
+
+        try {
+          const result = await this.sendEncryptedPush(sub, payloadObj, vapidKeys);
+          if (result.dead) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM push_subscriptions WHERE endpoint = ?",
+              target.endpoint
+            );
+          } else if (result.ok) {
+            sentNotifications++;
+            deliveredToAny = true;
+          } else {
+            hadTransientFailure = true;
+          }
+        } catch {
+          hadTransientFailure = true;
+        }
+      }
+
+      const nextAttempts = (item.attempts || 0) + 1;
+      if (
+        !deliveredToAny &&
+        hadTransientFailure &&
+        nextAttempts < PUSH_MAX_ATTEMPTS &&
+        ageMs <= PUSH_RETRY_WINDOW_MS
+      ) {
+        this.ctx.storage.sql.exec(
+          "UPDATE scheduled_pushes SET attempts = ?, target_timestamp = ? WHERE id = ?",
+          nextAttempts,
+          now + 15000,
+          item.id
+        );
+      } else {
+        this.ctx.storage.sql.exec("DELETE FROM scheduled_pushes WHERE id = ?", item.id);
+        if (item.kind !== "test") {
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO dispatched_ids (id, dispatched_at) VALUES (?, ?)",
+            item.id,
+            now
+          );
+        }
+        processedCount++;
+      }
+    }
+
+    await this.scheduleNextAlarm();
+
+    const rem = this.ctx.storage.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
+      .toArray();
+
+    return {
+      processed: processedCount,
+      sentNotifications,
+      remainingScheduled: rem[0]?.cnt || 0,
+    };
+  }
+
+  async alarm(): Promise<void> {
+    await this.dispatchDue();
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    const method = request.method.toUpperCase();
+
+    if (pathname === "/vapid-public-key" && method === "GET") {
+      const keys = await this.getVapidKeys();
+      return jsonResponse({ publicKey: keys.publicKey || "" });
+    }
+
+    if (pathname === "/status" && method === "GET") {
+      const deviceId = sanitizeDeviceId(url.searchParams.get("deviceId"));
+      const totalSubs = this.ctx.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM push_subscriptions")
+        .toArray();
+      const subsForDevice = deviceId
+        ? this.ctx.storage.sql
+            .exec<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM push_subscriptions WHERE device_id = ?",
+              deviceId
+            )
+            .toArray()
+        : totalSubs;
+      const scheduledForDevice = deviceId
+        ? this.ctx.storage.sql
+            .exec<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM scheduled_pushes WHERE device_id = ?",
+              deviceId
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
+            .toArray();
+
+      return jsonResponse({
+        ok: true,
+        subscriptions: subsForDevice[0]?.cnt || 0,
+        totalSubscriptions: totalSubs[0]?.cnt || 0,
+        scheduledCount: scheduledForDevice[0]?.cnt || 0,
+      });
+    }
+
+    if (pathname === "/subscribe" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      if (!isValidPushSubscription(body.subscription)) {
+        return jsonResponse({ error: "Assinatura Push inválida" }, 400);
+      }
+
+      this.upsertSubscription(body.subscription, sanitizeDeviceId(body.deviceId));
+      const totalSubs = this.ctx.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM push_subscriptions")
+        .toArray();
+
+      return jsonResponse({ success: true, count: totalSubs[0]?.cnt || 0 });
+    }
+
+    if (pathname === "/schedule" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const ts = Number(body.targetTimestamp);
+      const title = typeof body.title === "string" ? body.title.trim().slice(0, 140) : "";
+      if (!Number.isFinite(ts) || !title) {
+        return jsonResponse({ error: "Parâmetros incompletos" }, 400);
+      }
+
+      if (ts <= Date.now() - 90_000) {
+        return jsonResponse({ success: true, ignored: true, reason: "Timestamp no passado" });
+      }
+
+      const itemId = String(body.id || `rem_${Date.now()}`).slice(0, 180);
+      const dispatched = this.ctx.storage.sql
+        .exec<{ id: string }>("SELECT id FROM dispatched_ids WHERE id = ?", itemId)
+        .toArray();
+      if (dispatched.length > 0) {
+        return jsonResponse({ success: true, alreadyDispatched: true });
+      }
+
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        itemId,
+        sanitizeDeviceId(body.deviceId),
+        Math.round(ts),
+        title,
+        String(body.body || "Compromisso agendado no AGENDEI").slice(0, 320),
+        body.callAlert ? 1 : 0,
+        typeof body.appointmentId === "string" ? body.appointmentId.slice(0, 80) : null,
+        body.kind === "reminder" ? "reminder" : "at_time",
+        typeof body.tag === "string" ? body.tag.slice(0, 140) : null
+      );
+
+      if (ts <= Date.now()) {
+        await this.dispatchDue();
+      } else {
+        await this.scheduleNextAlarm();
+      }
+
+      const countRows = this.ctx.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
+        .toArray();
+      return jsonResponse({ success: true, scheduledCount: countRows[0]?.cnt || 0 });
+    }
+
+    if (pathname === "/sync" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const cleanDeviceId = sanitizeDeviceId(body.deviceId);
+      if (!cleanDeviceId || !Array.isArray(body.items)) {
+        return jsonResponse({ error: "deviceId e lista items são obrigatórios" }, 400);
+      }
+
+      if (isValidPushSubscription(body.subscription)) {
+        this.upsertSubscription(body.subscription, cleanDeviceId);
+      }
+
+      const now = Date.now();
+      const dispatchedRows = this.ctx.storage.sql
+        .exec<{ id: string }>("SELECT id FROM dispatched_ids")
+        .toArray();
+      const dispatchedSet = new Set(dispatchedRows.map((r) => r.id));
+
+      this.ctx.storage.sql.exec(
+        "DELETE FROM scheduled_pushes WHERE device_id = ? AND kind != 'test'",
+        cleanDeviceId
+      );
+
+      let syncedCount = 0;
+      for (const raw of body.items.slice(0, 500)) {
+        if (!raw || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        const ts = Number(entry.targetTimestamp);
+        const title = typeof entry.title === "string" ? entry.title.trim().slice(0, 140) : "";
+        const itemId = typeof entry.id === "string" ? entry.id.trim().slice(0, 180) : "";
+        if (!itemId || !title || !Number.isFinite(ts)) continue;
+        if (ts <= now - 90_000) continue;
+        if (dispatchedSet.has(itemId)) continue;
+
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+          itemId,
+          cleanDeviceId,
+          Math.round(ts),
+          title,
+          String(entry.body || "Compromisso agendado no AGENDEI").slice(0, 320),
+          entry.callAlert ? 1 : 0,
+          typeof entry.appointmentId === "string" ? entry.appointmentId.slice(0, 80) : null,
+          entry.kind === "reminder" ? "reminder" : "at_time",
+          typeof entry.tag === "string" ? entry.tag.slice(0, 140) : null
+        );
+        syncedCount++;
+      }
+
+      await this.dispatchDue();
+
+      const totalRows = this.ctx.storage.sql
+        .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM scheduled_pushes")
+        .toArray();
+
+      return jsonResponse({
+        success: true,
+        syncedCount,
+        totalScheduled: totalRows[0]?.cnt || 0,
+      });
+    }
+
+    if (pathname === "/test" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const cleanDeviceId = sanitizeDeviceId(body.deviceId);
+      const callAlert = Boolean(body.callAlert);
+      const delayNum = Math.max(0, Math.min(300, Number(body.delaySeconds) || 0));
+      const notifTitle = String(
+        body.title || (callAlert ? "📞 LIGAÇÃO: AGENDEI IA" : "AGENDEI - Alerta de Compromisso")
+      ).slice(0, 140);
+      const notifBody = String(
+        body.body ||
+          (callAlert
+            ? "Chamada urgente: Reunião Executiva em instantes!"
+            : "Seu compromisso agendado começa agora!")
+      ).slice(0, 300);
+
+      if (delayNum > 0) {
+        const testId = `test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const targetTimestamp = Date.now() + delayNum * 1000;
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO scheduled_pushes (id, device_id, target_timestamp, title, body, call_alert, appointment_id, kind, tag, attempts) VALUES (?, ?, ?, ?, ?, ?, NULL, 'test', ?, 0)",
+          testId,
+          cleanDeviceId,
+          targetTimestamp,
+          notifTitle,
+          notifBody,
+          callAlert ? 1 : 0,
+          `agendei-test-${Date.now()}`
+        );
+        await this.scheduleNextAlarm();
+
+        return jsonResponse({
+          success: true,
+          message: `Notificação agendada para daqui a ${delayNum} segundos. Você pode bloquear a tela ou fechar o app para testar!`,
+        });
+      }
+
+      const targets = this.getTargetSubscriptions(cleanDeviceId);
+      const vapidKeys = await this.getVapidKeys();
+      const payloadObj = {
+        title: notifTitle,
+        body: notifBody,
+        callAlert,
+        kind: "test",
+        tag: `agendei-test-${Date.now()}`,
+        timestamp: Date.now(),
+        url: callAlert ? `/?call=true&title=${encodeURIComponent(notifTitle)}` : "/",
+      };
+
+      let sent = 0;
+      for (const target of targets) {
+        try {
+          const sub = JSON.parse(target.subscription_json) as PushSubscription;
+          const result = await this.sendEncryptedPush(sub, payloadObj, vapidKeys);
+          if (result.dead) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM push_subscriptions WHERE endpoint = ?",
+              target.endpoint
+            );
+          } else if (result.ok) {
+            sent++;
+          }
+        } catch {
+          // ignore individual failure
+        }
+      }
+
+      return jsonResponse({ success: true, sent });
+    }
+
+    if (pathname === "/dispatch") {
+      const result = await this.dispatchDue();
+      return jsonResponse({
+        success: true,
+        processed: result.processed,
+        sentNotifications: result.sentNotifications,
+        remainingScheduled: result.remainingScheduled,
+        timestamp: Date.now(),
+      });
+    }
+
+    return jsonResponse({ error: "Rota interna não encontrada." }, 404);
+  }
+}
+
+const getSchedulerStub = (env: WorkerEnv) => {
+  const id = env.PUSH_SCHEDULER.idFromName("agendei-global-push-v1");
+  return env.PUSH_SCHEDULER.get(id);
+};
+
+const forwardToScheduler = async (
+  env: WorkerEnv,
+  path: string,
+  request?: Request
+): Promise<Response> => {
+  const stub = getSchedulerStub(env);
+  if (request) {
+    const targetUrl = new URL(path, "https://push-scheduler.internal");
+    const originalUrl = new URL(request.url);
+    targetUrl.search = originalUrl.search;
+    return stub.fetch(
+      new Request(targetUrl.toString(), {
+        method: request.method,
+        headers: request.headers,
+        body:
+          request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      })
+    );
+  }
+  return stub.fetch(new Request(`https://push-scheduler.internal${path}`, { method: "POST" }));
+};
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
@@ -37,11 +734,68 @@ export default {
       return jsonResponse({ error: "Método não permitido." }, 405);
     }
 
+    if (pathname === "/api/push-vapid-public-key" || pathname === "/push-vapid-public-key") {
+      if (method === "GET") {
+        return forwardToScheduler(env, "/vapid-public-key", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (pathname === "/api/push-status" || pathname === "/push-status") {
+      if (method === "GET") {
+        return forwardToScheduler(env, "/status", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (pathname === "/api/push-subscribe" || pathname === "/push-subscribe") {
+      if (method === "POST") {
+        return forwardToScheduler(env, "/subscribe", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (pathname === "/api/push-schedule" || pathname === "/push-schedule") {
+      if (method === "POST") {
+        return forwardToScheduler(env, "/schedule", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (pathname === "/api/push-sync" || pathname === "/push-sync") {
+      if (method === "POST") {
+        return forwardToScheduler(env, "/sync", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (pathname === "/api/push-test" || pathname === "/push-test") {
+      if (method === "POST") {
+        return forwardToScheduler(env, "/test", request);
+      }
+      return jsonResponse({ error: "Método não permitido." }, 405);
+    }
+
+    if (
+      pathname === "/api/cron/check-reminders" ||
+      pathname === "/cron/check-reminders"
+    ) {
+      const configuredSecret = (env.CRON_SECRET || "").trim();
+      if (configuredSecret) {
+        const auth = request.headers.get("authorization") || "";
+        if (auth !== `Bearer ${configuredSecret}`) {
+          return jsonResponse({ error: "Não autorizado." }, 401);
+        }
+      }
+      return forwardToScheduler(env, "/dispatch");
+    }
+
     if (pathname === "/api/health" || pathname === "/health") {
       return jsonResponse({
         status: "ok",
         runtime: "cloudflare-worker",
         hasGeminiKey: Boolean(env?.GEMINI_API_KEY?.trim()),
+        hasPushScheduler: Boolean(env?.PUSH_SCHEDULER),
       });
     }
 
@@ -69,5 +823,9 @@ export default {
     }
 
     return new Response("Not Found", { status: 404 });
+  },
+
+  async scheduled(_controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(forwardToScheduler(env, "/dispatch"));
   },
 };
