@@ -627,7 +627,7 @@ const App: React.FC = () => {
       } catch {
         // ignore storage errors
       }
-      scheduleAndroidPostInstallPermissions(1200);
+      scheduleAndroidPostInstallPermissions(600);
     };
 
     window.addEventListener('beforeinstallprompt', handler);
@@ -660,7 +660,7 @@ const App: React.FC = () => {
       await new Promise<void>((resolve) => {
         const start = Date.now();
         const check = () => {
-          if ((window as any).__agendeiInstallPrompt || Date.now() - start >= 700) {
+          if ((window as any).__agendeiInstallPrompt || Date.now() - start >= 1000) {
             resolve();
             return;
           }
@@ -684,15 +684,14 @@ const App: React.FC = () => {
           if (installFallbackTimerRef.current !== null) {
             window.clearTimeout(installFallbackTimerRef.current);
           }
-          // Aguarda o WebAPK concluir; se o navegador/aparelho não concluir em 7s, abre opção manual de atalho na tela inicial
+          // Não interrompe a instalação WebAPK com diálogos; aguarda appinstalled concluir (ou até 15s para abrir fallback manual de atalho)
           installFallbackTimerRef.current = window.setTimeout(() => {
             installFallbackTimerRef.current = null;
             (window as any).__agendeiInstalling = false;
             setIsInstallingApp(false);
             setIsAndroidModalOpen(true);
             requestInstallPermissions();
-          }, 7000);
-          scheduleAndroidPostInstallPermissions(2500);
+          }, 15000);
           return;
         }
 
@@ -1982,21 +1981,16 @@ _Enviado via AGENDEI_`.trim();
             <div className="space-y-4 text-sm font-medium text-blue-100">
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
-                <span>No Google Chrome, toque no menu de <strong>3 pontos (⋮)</strong> no canto superior direito.</span>
+                <span>Se abriu pelo WhatsApp/Instagram, toque nos <strong>3 pontos (⋮)</strong> e escolha <strong>&quot;Abrir no navegador&quot;</strong> (Chrome) primeiro.</span>
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
-                <span>Toque em <strong>&quot;Adicionar à tela inicial&quot;</strong> (ou <strong>&quot;Instalar aplicativo&quot;</strong>) — se o ícone já estiver na gaveta de apps, arraste ou use &quot;Adicionar à tela inicial&quot; para fixar na frente.</span>
+                <span>No Google Chrome, toque nos <strong>3 pontos (⋮)</strong> ➔ <strong>&quot;Adicionar à tela inicial&quot;</strong> ➔ <strong>&quot;Criar atalho&quot;</strong> (ou <strong>&quot;Instalar aplicativo&quot;</strong>).</span>
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">3</span>
-                <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> e executá-lo sem a barra do navegador. Ao abrir, permita Notificações e Microfone.</span>
+                <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> na tela inicial (se foi para a gaveta de apps, arraste para a tela inicial). Ao abrir, permita Notificações e Microfone.</span>
               </p>
-              {isInAppBrowser && (
-                <p className="text-[11px] text-[#FDD835] font-bold text-center bg-white/5 p-3 rounded-xl border border-[#FDD835]/30">
-                  Se abriu pelo WhatsApp/Instagram, toque nos 3 pontos e escolha &quot;Abrir no navegador&quot; (Chrome) primeiro.
-                </p>
-              )}
             </div>
             <button
               onClick={() => setIsAndroidModalOpen(false)}

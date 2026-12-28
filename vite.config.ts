@@ -65,7 +65,7 @@ export default defineConfig(() => {
             runtimeCaching: [
               {
                 urlPattern: ({ request, url }) =>
-                  request.mode === 'navigate' &&
+                  (request.mode === 'navigate' || url.pathname === '/') &&
                   !url.pathname.startsWith('/api/') &&
                   !url.pathname.startsWith('/manifest.') &&
                   !url.pathname.startsWith('/sw'),

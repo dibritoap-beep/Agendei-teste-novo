@@ -314,9 +314,14 @@ if (import.meta.env.DEV) {
     }
 
     const updateSW = registerSW({
+      immediate: true,
+      onNeedReload() {
+        triggerOneTimeSwReload();
+      },
       onRegisteredSW(_swUrl, registration) {
         if (!registration) return;
         const checkUpdate = () => {
+          if ((window as any).__agendeiInstalling) return;
           registration.update().catch(() => {});
         };
         checkUpdate();
