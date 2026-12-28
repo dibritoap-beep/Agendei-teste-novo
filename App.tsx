@@ -464,7 +464,11 @@ const App: React.FC = () => {
     ensurePushReady().catch(() => {});
 
     let gestureListenerAttached = false;
-    const onFirstGesture = () => {
+    const onFirstGesture = (ev: Event) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest?.('[data-testid="top-install-button"]')) {
+        return;
+      }
       gestureListenerAttached = false;
       if (cancelled || getNotificationPermissionState() !== 'default') return;
       registerPushNotifications(rarbDeviceId)
@@ -532,12 +536,54 @@ const App: React.FC = () => {
     }
   };
 
+  const lastInstallPermRequestRef = useRef<number>(0);
+
   const detectIsIOS = () => {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
     const isTouchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
     return (/iPad|iPhone|iPod/.test(ua) || isTouchMac) && !(window as any).MSStream;
   };
+
+  const detectIsInAppBrowser = () => {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    return /FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger|TikTok|Snapchat/i.test(ua);
+  };
+
+  const requestInstallPermissions = () => {
+    const now = Date.now();
+    if (now - lastInstallPermRequestRef.current < 4000) return;
+    lastInstallPermRequestRef.current = now;
+
+    // Solicita notificações primeiro e microfone em seguida para evitar conflito de diálogos no celular
+    requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
+      setNotificationPermission(permission);
+      if (subscribed) {
+        setIsPushSubscribed(true);
+        syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+      }
+      requestMicrophoneOnInstall();
+    });
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    try {
+      const mql = window.matchMedia('(display-mode: standalone)');
+      const onDisplayModeChange = (ev: MediaQueryListEvent) => {
+        if (ev.matches) {
+          setShowInstallBanner(false);
+        }
+      };
+      mql.addEventListener?.('change', onDisplayModeChange);
+      return () => {
+        mql.removeEventListener?.('change', onDisplayModeChange);
+      };
+    } catch {
+      return undefined;
+    }
+  }, []);
 
   useEffect(() => {
     if ((window as any).__agendeiInstallPrompt) {
@@ -561,14 +607,7 @@ const App: React.FC = () => {
       } catch {
         // ignore storage errors
       }
-      requestMicrophoneOnInstall();
-      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
-        setNotificationPermission(permission);
-        if (subscribed) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      });
+      requestInstallPermissions();
     };
 
     window.addEventListener('beforeinstallprompt', handler);
@@ -582,14 +621,7 @@ const App: React.FC = () => {
   const handleInstallClick = async () => {
     const isIOS = detectIsIOS();
     if (isIOS) {
-      requestMicrophoneOnInstall();
-      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
-        setNotificationPermission(permission);
-        if (subscribed) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      });
+      requestInstallPermissions();
       setIsIOSModalOpen(true);
       return;
     }
@@ -613,23 +645,9 @@ const App: React.FC = () => {
       }
       (window as any).__agendeiInstallPrompt = null;
       setInstallPromptEvent(null);
-      requestMicrophoneOnInstall();
-      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
-        setNotificationPermission(permission);
-        if (subscribed) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      });
+      requestInstallPermissions();
     } else {
-      requestMicrophoneOnInstall();
-      requestNotificationsOnInstall(rarbDeviceId, ({ permission, subscribed }) => {
-        setNotificationPermission(permission);
-        if (subscribed) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      });
+      requestInstallPermissions();
       setIsAndroidModalOpen(true);
     }
   };
@@ -727,18 +745,30 @@ const App: React.FC = () => {
     }
   }, [reports]);
 
-  // Request microphone and notification permissions on first open / first install
+  // Request notification and microphone permissions sequentially on first open / first install
   useEffect(() => {
-    requestMicrophoneOnFirstOpen().catch(() => {});
-    requestNotificationsOnFirstOpen(rarbDeviceId)
-      .then(({ permission, subscribed }) => {
-        setNotificationPermission(permission);
-        if (subscribed) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+    let active = true;
+    const requestInitialPermissions = async () => {
+      try {
+        const { permission, subscribed } = await requestNotificationsOnFirstOpen(rarbDeviceId);
+        if (active) {
+          setNotificationPermission(permission);
+          if (subscribed) {
+            setIsPushSubscribed(true);
+            syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+          }
         }
-      })
-      .catch(() => {});
+      } catch {
+        // ignore notification errors on unsupported browsers
+      }
+      if (active) {
+        requestMicrophoneOnFirstOpen().catch(() => {});
+      }
+    };
+    requestInitialPermissions();
+    return () => {
+      active = false;
+    };
   }, [rarbDeviceId]);
 
   // Check for reminders in foreground
@@ -1717,10 +1747,40 @@ _Enviado via AGENDEI_`.trim();
     );
   };
 
+  const isInAppBrowser = detectIsInAppBrowser();
+
+  const topInstallBanner = showInstallBanner ? (
+    <div className="pt-4 w-full animate-in slide-in-from-top-4 duration-500">
+      <div className="bg-[#112240] border-2 border-[#FDD835] rounded-2xl shadow-2xl p-4 flex items-center gap-4 relative w-full">
+        <button onClick={dismissInstallBanner} aria-label="Fechar aviso de instalação" className="absolute -top-2 -right-2 w-8 h-8 bg-[#1A2B4C] border border-[#233559] rounded-full flex items-center justify-center text-white hover:bg-red-500 hover:text-white transition-all shadow-md z-10">
+          <X size={16} />
+        </button>
+        <div className="flex-shrink-0 relative">
+          <img src="/logo.svg" alt="Logo" className="w-[52px] h-[52px] rounded-full border-2 border-[#FDD835] shadow-[0_0_15px_rgba(253,216,53,0.3)] object-cover bg-[#1A2B4C]" />
+          <div className="absolute -bottom-1 -right-1 w-5 h-5 bg-[#FDD835] rounded-full flex items-center justify-center border-2 border-[#112240]">
+            <Sparkles size={10} className="text-black" />
+          </div>
+        </div>
+        <div className="flex-1 min-w-0">
+          <h4 className="text-sm font-black text-white uppercase tracking-wider">Instalar Agendei</h4>
+          <p className="text-[10px] text-white/70 uppercase">Tenha acesso rápido direto na sua tela inicial.</p>
+        </div>
+        <button onClick={handleInstallClick} data-testid="top-install-button" className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md shrink-0">
+          Instalar
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <>
       {isActivationLocked && (
-        <div className="fixed inset-0 z-[5000] bg-[#0A1931] flex items-center justify-center p-5">
+        <div className="fixed inset-0 z-[5000] bg-[#0A1931] flex flex-col items-center justify-start sm:justify-center p-5 overflow-y-auto gap-4">
+          {topInstallBanner && (
+            <div className="w-full max-w-sm shrink-0">
+              {topInstallBanner}
+            </div>
+          )}
           <div className="w-full max-w-sm bg-[#112240] border-2 border-[#FDD835]/50 rounded-[2rem] p-7 shadow-2xl text-center space-y-5">
             <div className="w-16 h-16 bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full flex items-center justify-center mx-auto text-[#FDD835]">
               <KeyRound size={28} />
@@ -1815,7 +1875,12 @@ _Enviado via AGENDEI_`.trim();
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
                 <span>Role para baixo e toque em <strong>"Adicionar à Tela de Início"</strong> <Plus size={16} className="inline mx-1 align-text-bottom" /> e depois em <strong>"Adicionar"</strong>.</span>
               </p>
-              <p className="text-[11px] text-white/60 text-center">O Agendei funcionará como atalho independente com sua logo oficial na tela inicial do iPhone/iPad.</p>
+              {isInAppBrowser && (
+                <p className="text-[11px] text-[#FDD835] font-bold text-center bg-white/5 p-3 rounded-xl border border-[#FDD835]/30">
+                  Se abriu pelo WhatsApp/Instagram, toque nos 3 pontos ou no ícone do navegador e abra primeiro no Safari.
+                </p>
+              )}
+              <p className="text-[11px] text-white/60 text-center">O Agendei funcionará como atalho independente com sua logo oficial na tela inicial do iPhone/iPad. Ao abrir pelo atalho, permita Notificações e Microfone.</p>
             </div>
             <div className="mt-5 space-y-2.5">
               {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
@@ -1859,8 +1924,13 @@ _Enviado via AGENDEI_`.trim();
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">3</span>
-                <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> e executá-lo sem a barra do navegador.</span>
+                <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> e executá-lo sem a barra do navegador. Ao abrir, permita Notificações e Microfone.</span>
               </p>
+              {isInAppBrowser && (
+                <p className="text-[11px] text-[#FDD835] font-bold text-center bg-white/5 p-3 rounded-xl border border-[#FDD835]/30">
+                  Se abriu pelo WhatsApp/Instagram, toque nos 3 pontos e escolha &quot;Abrir no navegador&quot; (Chrome) primeiro.
+                </p>
+              )}
             </div>
             <button
               onClick={() => setIsAndroidModalOpen(false)}
@@ -1897,28 +1967,7 @@ _Enviado via AGENDEI_`.trim();
       )}
 
     <div className="min-h-screen flex flex-col pb-44 px-4 sm:px-6 md:px-8 max-w-2xl mx-auto w-full">
-      {showInstallBanner && (
-        <div className="pt-4 w-full animate-in slide-in-from-top-4 duration-500">
-          <div className="bg-[#112240] border-2 border-[#FDD835] rounded-2xl shadow-2xl p-4 flex items-center gap-4 relative w-full">
-            <button onClick={dismissInstallBanner} aria-label="Fechar aviso de instalação" className="absolute -top-2 -right-2 w-8 h-8 bg-[#1A2B4C] border border-[#233559] rounded-full flex items-center justify-center text-white hover:bg-red-500 hover:text-white transition-all shadow-md z-10">
-              <X size={16} />
-            </button>
-            <div className="flex-shrink-0 relative">
-              <img src="/logo.svg" alt="Logo" className="w-[52px] h-[52px] rounded-full border-2 border-[#FDD835] shadow-[0_0_15px_rgba(253,216,53,0.3)] object-cover bg-[#1A2B4C]" />
-              <div className="absolute -bottom-1 -right-1 w-5 h-5 bg-[#FDD835] rounded-full flex items-center justify-center border-2 border-[#112240]">
-                <Sparkles size={10} className="text-black" />
-              </div>
-            </div>
-            <div className="flex-1 min-w-0">
-              <h4 className="text-sm font-black text-white uppercase tracking-wider">Instalar Agendei</h4>
-              <p className="text-[10px] text-white/70 uppercase">Tenha acesso rápido direto na sua tela inicial.</p>
-            </div>
-            <button onClick={handleInstallClick} data-testid="top-install-button" className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md shrink-0">
-              Instalar
-            </button>
-          </div>
-        </div>
-      )}
+      {!isActivationLocked && topInstallBanner}
       <header className="pt-8 pb-4 flex flex-col items-center relative w-full">
         <div className="mb-3 relative">
           <div className="w-[72px] h-[72px] bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full flex items-center justify-center text-white shadow-[0_0_20px_rgba(253,216,53,0.4)]">
