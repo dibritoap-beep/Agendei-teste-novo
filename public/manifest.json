@@ -2,7 +2,7 @@
   "id": "/",
   "short_name": "Agendei",
   "name": "Agendei - Assistente Executivo",
-  "description": "Agenda Inteligente e Transcrição de Reuniões com Inteligência Artificial",
+  "description": "Agenda Inteligente e Transcrição de Reuniões com IA",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -10,7 +10,6 @@
   "theme_color": "#0A1931",
   "background_color": "#0A1931",
   "lang": "pt-BR",
-  "dir": "ltr",
   "categories": ["productivity", "business", "utilities"],
   "icons": [
     {

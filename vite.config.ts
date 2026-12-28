@@ -73,6 +73,9 @@ export default defineConfig(() => {
                 options: {
                   cacheName: 'agendei-pages',
                   networkTimeoutSeconds: 4,
+                  precacheFallback: {
+                    fallbackURL: 'index.html'
+                  },
                   cacheableResponse: {
                     statuses: [0, 200]
                   },

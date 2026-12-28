@@ -286,6 +286,9 @@ if (import.meta.env.DEV) {
   const SW_REFRESH_TS_KEY = 'agendei_sw_refresh_ts';
   const triggerOneTimeSwReload = () => {
     try {
+      if ((window as any).__agendeiInstalling) {
+        return;
+      }
       const last = Number(localStorage.getItem(SW_REFRESH_TS_KEY) || '0');
       if (sessionStorage.getItem(SW_REFRESH_RELOAD_KEY) === '1' || (last && Date.now() - last < 20000)) {
         return;

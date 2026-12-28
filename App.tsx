@@ -585,6 +585,20 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const [isInstallingApp, setIsInstallingApp] = useState(false);
+  const installPermissionTimerRef = useRef<number | null>(null);
+  const installFallbackTimerRef = useRef<number | null>(null);
+
+  const scheduleAndroidPostInstallPermissions = (delayMs: number) => {
+    if (installPermissionTimerRef.current !== null) {
+      window.clearTimeout(installPermissionTimerRef.current);
+    }
+    installPermissionTimerRef.current = window.setTimeout(() => {
+      installPermissionTimerRef.current = null;
+      requestInstallPermissions();
+    }, delayMs);
+  };
+
   useEffect(() => {
     if ((window as any).__agendeiInstallPrompt) {
       setInstallPromptEvent((window as any).__agendeiInstallPrompt);
@@ -597,8 +611,14 @@ const App: React.FC = () => {
     };
 
     const handleInstalled = () => {
+      if (installFallbackTimerRef.current !== null) {
+        window.clearTimeout(installFallbackTimerRef.current);
+        installFallbackTimerRef.current = null;
+      }
+      (window as any).__agendeiInstalling = false;
       (window as any).__agendeiInstallPrompt = null;
       setInstallPromptEvent(null);
+      setIsInstallingApp(false);
       setShowInstallBanner(false);
       setIsAndroidModalOpen(false);
       setIsIOSModalOpen(false);
@@ -607,7 +627,7 @@ const App: React.FC = () => {
       } catch {
         // ignore storage errors
       }
-      requestInstallPermissions();
+      scheduleAndroidPostInstallPermissions(1200);
     };
 
     window.addEventListener('beforeinstallprompt', handler);
@@ -615,10 +635,18 @@ const App: React.FC = () => {
     return () => {
       window.removeEventListener('beforeinstallprompt', handler);
       window.removeEventListener('appinstalled', handleInstalled);
+      if (installFallbackTimerRef.current !== null) {
+        window.clearTimeout(installFallbackTimerRef.current);
+      }
+      if (installPermissionTimerRef.current !== null) {
+        window.clearTimeout(installPermissionTimerRef.current);
+      }
     };
   }, [rarbDeviceId]);
 
   const handleInstallClick = async () => {
+    if (isInstallingApp) return;
+
     const isIOS = detectIsIOS();
     if (isIOS) {
       requestInstallPermissions();
@@ -626,26 +654,59 @@ const App: React.FC = () => {
       return;
     }
 
-    const promptEvent = installPromptEvent || (window as any).__agendeiInstallPrompt;
+    let promptEvent = installPromptEvent || (window as any).__agendeiInstallPrompt;
+    if (!promptEvent) {
+      // Aguarda brevemente caso o Service Worker esteja terminando o registro inicial
+      await new Promise<void>((resolve) => {
+        const start = Date.now();
+        const check = () => {
+          if ((window as any).__agendeiInstallPrompt || Date.now() - start >= 700) {
+            resolve();
+            return;
+          }
+          window.setTimeout(check, 100);
+        };
+        check();
+      });
+      promptEvent = installPromptEvent || (window as any).__agendeiInstallPrompt;
+    }
+
     if (promptEvent) {
+      (window as any).__agendeiInstalling = true;
+      setIsInstallingApp(true);
       try {
         await promptEvent.prompt();
         const { outcome } = await promptEvent.userChoice;
+        (window as any).__agendeiInstallPrompt = null;
+        setInstallPromptEvent(null);
+
         if (outcome === 'accepted') {
-          setShowInstallBanner(false);
-          try {
-            localStorage.setItem('agendavoz_install_dismissed', 'true');
-          } catch {
-            // ignore storage errors
+          if (installFallbackTimerRef.current !== null) {
+            window.clearTimeout(installFallbackTimerRef.current);
           }
+          // Aguarda o WebAPK concluir; se o navegador/aparelho não concluir em 7s, abre opção manual de atalho na tela inicial
+          installFallbackTimerRef.current = window.setTimeout(() => {
+            installFallbackTimerRef.current = null;
+            (window as any).__agendeiInstalling = false;
+            setIsInstallingApp(false);
+            setIsAndroidModalOpen(true);
+            requestInstallPermissions();
+          }, 7000);
+          scheduleAndroidPostInstallPermissions(2500);
+          return;
         }
+
+        (window as any).__agendeiInstalling = false;
+        setIsInstallingApp(false);
       } catch (e) {
         console.error("Erro ao instalar:", e);
+        (window as any).__agendeiInstalling = false;
+        (window as any).__agendeiInstallPrompt = null;
+        setInstallPromptEvent(null);
+        setIsInstallingApp(false);
+        requestInstallPermissions();
         setIsAndroidModalOpen(true);
       }
-      (window as any).__agendeiInstallPrompt = null;
-      setInstallPromptEvent(null);
-      requestInstallPermissions();
     } else {
       requestInstallPermissions();
       setIsAndroidModalOpen(true);
@@ -1765,8 +1826,13 @@ _Enviado via AGENDEI_`.trim();
           <h4 className="text-sm font-black text-white uppercase tracking-wider">Instalar Agendei</h4>
           <p className="text-[10px] text-white/70 uppercase">Tenha acesso rápido direto na sua tela inicial.</p>
         </div>
-        <button onClick={handleInstallClick} data-testid="top-install-button" className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md shrink-0">
-          Instalar
+        <button
+          onClick={handleInstallClick}
+          disabled={isInstallingApp}
+          data-testid="top-install-button"
+          className="px-4 py-2 bg-[#FDD835] text-black font-black uppercase text-[10px] tracking-widest rounded-xl hover:scale-105 active:scale-95 transition-all shadow-md shrink-0 disabled:opacity-80"
+        >
+          {isInstallingApp ? 'Instalando...' : 'Instalar'}
         </button>
       </div>
     </div>
@@ -1920,7 +1986,7 @@ _Enviado via AGENDEI_`.trim();
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
-                <span>Selecione <strong>"Instalar aplicativo"</strong> ou <strong>"Adicionar à tela inicial"</strong>.</span>
+                <span>Toque em <strong>&quot;Adicionar à tela inicial&quot;</strong> (ou <strong>&quot;Instalar aplicativo&quot;</strong>) — se o ícone já estiver na gaveta de apps, arraste ou use &quot;Adicionar à tela inicial&quot; para fixar na frente.</span>
               </p>
               <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
                 <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">3</span>
