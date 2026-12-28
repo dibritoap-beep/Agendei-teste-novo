@@ -169,12 +169,17 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
     }
     const result = await new Promise<NotificationPermission>((resolve) => {
       try {
+        const fallbackPerm = (): NotificationPermission => {
+          const cur = getNotificationPermissionState();
+          return cur === 'granted' || cur === 'denied' ? cur : 'default';
+        };
         const maybePromise = Notification.requestPermission((cbPerm) => resolve(cbPerm));
         if (maybePromise && typeof (maybePromise as Promise<NotificationPermission>).then === 'function') {
-          (maybePromise as Promise<NotificationPermission>).then(resolve).catch(() => resolve(getNotificationPermissionState() === 'granted' ? 'granted' : 'denied'));
+          (maybePromise as Promise<NotificationPermission>).then(resolve).catch(() => resolve(fallbackPerm()));
         }
       } catch {
-        resolve('denied');
+        const cur = getNotificationPermissionState();
+        resolve(cur === 'granted' || cur === 'denied' ? cur : 'default');
       }
     });
     if (result === 'granted') {
@@ -182,7 +187,8 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
     }
     return result;
   } catch {
-    return 'denied';
+    const cur = getNotificationPermissionState();
+    return cur === 'granted' || cur === 'denied' ? cur : 'default';
   }
 }
 

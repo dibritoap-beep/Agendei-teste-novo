@@ -469,23 +469,37 @@ const App: React.FC = () => {
       if (target?.closest?.('[data-testid="top-install-button"]')) {
         return;
       }
-      gestureListenerAttached = false;
-      if (cancelled || getNotificationPermissionState() !== 'default') return;
-      registerPushNotifications(rarbDeviceId)
-        .then((res) => {
-          if (!cancelled) {
-            setNotificationPermission(getNotificationPermissionState());
-            if (res.success) {
-              setIsPushSubscribed(true);
-              syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+      if (gestureListenerAttached) {
+        window.removeEventListener('click', onFirstGesture, { capture: true });
+        gestureListenerAttached = false;
+      }
+      if (cancelled) return;
+
+      const currentPerm = getNotificationPermissionState();
+      if (currentPerm === 'default') {
+        registerPushNotifications(rarbDeviceId)
+          .then((res) => {
+            if (!cancelled) {
+              setNotificationPermission(getNotificationPermissionState());
+              if (res.success) {
+                setIsPushSubscribed(true);
+                syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+              }
             }
-          }
-        })
-        .catch(() => {});
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (!cancelled) {
+              requestMicrophoneOnFirstOpen().catch(() => {});
+            }
+          });
+      } else {
+        requestMicrophoneOnFirstOpen().catch(() => {});
+      }
     };
 
     if (getNotificationPermissionState() === 'default') {
-      window.addEventListener('click', onFirstGesture, { once: true, capture: true });
+      window.addEventListener('click', onFirstGesture, { capture: true });
       gestureListenerAttached = true;
     }
 
@@ -538,17 +552,25 @@ const App: React.FC = () => {
 
   const lastInstallPermRequestRef = useRef<number>(0);
 
-  const detectIsIOS = () => {
-    if (typeof navigator === 'undefined') return false;
+  const detectDevicePlatform = (): 'ios' | 'android' | 'desktop' => {
+    if (typeof navigator === 'undefined') return 'desktop';
     const ua = navigator.userAgent || '';
     const isTouchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
-    return (/iPad|iPhone|iPod/.test(ua) || isTouchMac) && !(window as any).MSStream;
+    if ((/iPad|iPhone|iPod/i.test(ua) || isTouchMac) && !(window as any).MSStream) {
+      return 'ios';
+    }
+    if (/Android/i.test(ua)) {
+      return 'android';
+    }
+    return 'desktop';
   };
+
+  const detectIsIOS = () => detectDevicePlatform() === 'ios';
 
   const detectIsInAppBrowser = () => {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
-    return /FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger|TikTok|Snapchat/i.test(ua);
+    return /FBAN|FBAV|Instagram|WhatsApp|Line\/|MicroMessenger|TikTok|Snapchat|wv\)/i.test(ua);
   };
 
   const requestInstallPermissions = () => {
@@ -647,20 +669,43 @@ const App: React.FC = () => {
   const handleInstallClick = async () => {
     if (isInstallingApp) return;
 
-    const isIOS = detectIsIOS();
-    if (isIOS) {
-      requestInstallPermissions();
+    const platform = detectDevicePlatform();
+    const inAppBrowser = detectIsInAppBrowser();
+
+    if (platform === 'ios') {
       setIsIOSModalOpen(true);
+      if (!inAppBrowser && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        try {
+          await navigator.share({
+            title: 'Agendei',
+            text: 'Toque em "Adicionar à Tela de Início" para instalar o Agendei.',
+            url: window.location.origin,
+          });
+        } catch {
+          // Usuário fechou a folha de compartilhamento ou o navegador bloqueou; instruções permanecem visíveis
+        } finally {
+          requestInstallPermissions();
+        }
+      } else {
+        requestInstallPermissions();
+      }
+      return;
+    }
+
+    if (inAppBrowser) {
+      requestInstallPermissions();
+      setIsAndroidModalOpen(true);
       return;
     }
 
     let promptEvent = installPromptEvent || (window as any).__agendeiInstallPrompt;
     if (!promptEvent) {
-      // Aguarda brevemente caso o Service Worker esteja terminando o registro inicial
+      setIsInstallingApp(true);
+      // Aguarda brevemente dentro da janela de ativação do usuário caso o Service Worker esteja concluindo o registro inicial
       await new Promise<void>((resolve) => {
         const start = Date.now();
         const check = () => {
-          if ((window as any).__agendeiInstallPrompt || Date.now() - start >= 1000) {
+          if ((window as any).__agendeiInstallPrompt || Date.now() - start >= 2500) {
             resolve();
             return;
           }
@@ -707,6 +752,7 @@ const App: React.FC = () => {
         setIsAndroidModalOpen(true);
       }
     } else {
+      setIsInstallingApp(false);
       requestInstallPermissions();
       setIsAndroidModalOpen(true);
     }
@@ -1807,6 +1853,7 @@ _Enviado via AGENDEI_`.trim();
     );
   };
 
+  const devicePlatform = detectDevicePlatform();
   const isInAppBrowser = detectIsInAppBrowser();
 
   const topInstallBanner = showInstallBanner ? (
@@ -1924,7 +1971,7 @@ _Enviado via AGENDEI_`.trim();
       )}
 
       {isIOSModalOpen && (
-        <div className="fixed inset-0 z-[3000] flex flex-col justify-end p-4 animate-in fade-in duration-300">
+        <div className="fixed inset-0 z-[6000] flex flex-col justify-end p-4 animate-in fade-in duration-300">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsIOSModalOpen(false)}></div>
           <div className="bg-[#112240] rounded-[2rem] p-6 w-full max-w-sm mx-auto relative shadow-2xl border-t-8 border-t-[#FDD835] mb-4 animate-in slide-in-from-bottom-10">
             <button onClick={() => setIsIOSModalOpen(false)} className="absolute top-4 right-4 text-white/50 hover:text-white">
@@ -1932,23 +1979,33 @@ _Enviado via AGENDEI_`.trim();
             </button>
             <h3 className="text-xl font-black uppercase text-white mb-6 text-center">Atalho na Tela de Início (iOS)</h3>
             <div className="space-y-4 text-sm font-medium text-blue-100">
-              <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
-                <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
-                <span>Toque no botão de <strong>Compartilhar</strong> <Share2 size={16} className="inline mx-1 align-text-bottom" /> na barra do navegador (Safari).</span>
-              </p>
-              <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
-                <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
-                <span>Role para baixo e toque em <strong>"Adicionar à Tela de Início"</strong> <Plus size={16} className="inline mx-1 align-text-bottom" /> e depois em <strong>"Adicionar"</strong>.</span>
-              </p>
-              {isInAppBrowser && (
-                <p className="text-[11px] text-[#FDD835] font-bold text-center bg-white/5 p-3 rounded-xl border border-[#FDD835]/30">
-                  Se abriu pelo WhatsApp/Instagram, toque nos 3 pontos ou no ícone do navegador e abra primeiro no Safari.
-                </p>
+              {isInAppBrowser ? (
+                <>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl border border-[#FDD835]/30">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
+                    <span>Toque no ícone do navegador ou nos <strong>3 pontos (⋯)</strong> e escolha <strong>&quot;Abrir no Safari&quot;</strong>.</span>
+                  </p>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
+                    <span>No Safari, toque em <strong>Compartilhar</strong> <Share2 size={16} className="inline mx-1 align-text-bottom" /> ➔ <strong>&quot;Adicionar à Tela de Início&quot;</strong> <Plus size={16} className="inline mx-1 align-text-bottom" /> ➔ <strong>&quot;Adicionar&quot;</strong>.</span>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
+                    <span>Toque em <strong>Compartilhar</strong> <Share2 size={16} className="inline mx-1 align-text-bottom" /> na barra do navegador (ou no botão abaixo).</span>
+                  </p>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
+                    <span>Role para baixo e toque em <strong>&quot;Adicionar à Tela de Início&quot;</strong> <Plus size={16} className="inline mx-1 align-text-bottom" /> e depois em <strong>&quot;Adicionar&quot;</strong>.</span>
+                  </p>
+                </>
               )}
-              <p className="text-[11px] text-white/60 text-center">O Agendei funcionará como atalho independente com sua logo oficial na tela inicial do iPhone/iPad. Ao abrir pelo atalho, permita Notificações e Microfone.</p>
+              <p className="text-[11px] text-white/60 text-center">O Agendei ficará na tela inicial do seu iPhone/iPad com o ícone oficial. Ao abrir pelo atalho, permita Notificações e Microfone.</p>
             </div>
             <div className="mt-5 space-y-2.5">
-              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+              {!isInAppBrowser && typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
                 <button
                   type="button"
                   onClick={handleOpenIOSShareForShortcut}
@@ -1971,26 +2028,50 @@ _Enviado via AGENDEI_`.trim();
       )}
 
       {isAndroidModalOpen && (
-        <div className="fixed inset-0 z-[3000] flex flex-col justify-end p-4 animate-in fade-in duration-300">
+        <div className="fixed inset-0 z-[6000] flex flex-col justify-end p-4 animate-in fade-in duration-300">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsAndroidModalOpen(false)}></div>
           <div className="bg-[#112240] rounded-[2rem] p-6 w-full max-w-sm mx-auto relative shadow-2xl border-t-8 border-t-[#FDD835] mb-4 animate-in slide-in-from-bottom-10">
             <button onClick={() => setIsAndroidModalOpen(false)} className="absolute top-4 right-4 text-white/50 hover:text-white">
               <X size={24} />
             </button>
-            <h3 className="text-xl font-black uppercase text-white mb-6 text-center">Instalar Aplicativo</h3>
+            <h3 className="text-xl font-black uppercase text-white mb-6 text-center">
+              {devicePlatform === 'android' ? 'Instalar no Android' : 'Instalar Aplicativo'}
+            </h3>
             <div className="space-y-4 text-sm font-medium text-blue-100">
-              <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
-                <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
-                <span>Se abriu pelo WhatsApp/Instagram, toque nos <strong>3 pontos (⋮)</strong> e escolha <strong>&quot;Abrir no navegador&quot;</strong> (Chrome) primeiro.</span>
-              </p>
-              <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
-                <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
-                <span>No Google Chrome, toque nos <strong>3 pontos (⋮)</strong> ➔ <strong>&quot;Adicionar à tela inicial&quot;</strong> ➔ <strong>&quot;Criar atalho&quot;</strong> (ou <strong>&quot;Instalar aplicativo&quot;</strong>).</span>
-              </p>
-              <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
-                <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">3</span>
-                <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> na tela inicial (se foi para a gaveta de apps, arraste para a tela inicial). Ao abrir, permita Notificações e Microfone.</span>
-              </p>
+              {devicePlatform === 'desktop' ? (
+                <>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
+                    <span>Toque no ícone de instalação na barra de endereço do navegador (ou no menu <strong>⋮</strong> ➔ <strong>&quot;Instalar Agendei&quot;</strong>).</span>
+                  </p>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
+                    <span>Confirme para criar o atalho e permita Notificações e Microfone quando solicitado.</span>
+                  </p>
+                </>
+              ) : isInAppBrowser ? (
+                <>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl border border-[#FDD835]/30">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
+                    <span>Toque nos <strong>3 pontos (⋮)</strong> no canto da tela e escolha <strong>&quot;Abrir no navegador&quot;</strong> (Google Chrome).</span>
+                  </p>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
+                    <span>No Chrome, toque no botão <strong>Instalar</strong> do topo (ou <strong>⋮</strong> ➔ <strong>&quot;Adicionar à tela inicial&quot;</strong>) para fixar o ícone oficial do <strong>AGENDEI</strong>.</span>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">1</span>
+                    <span>No navegador (Chrome), toque nos <strong>3 pontos (⋮)</strong> ➔ <strong>&quot;Adicionar à tela inicial&quot;</strong> ➔ <strong>&quot;Criar atalho&quot;</strong> (ou <strong>&quot;Instalar aplicativo&quot;</strong>).</span>
+                  </p>
+                  <p className="flex items-center gap-3 bg-white/5 p-4 rounded-xl">
+                    <span className="bg-[#1A2B4C] text-[#FDD835] w-6 h-6 rounded-full flex items-center justify-center font-black flex-shrink-0">2</span>
+                    <span>Confirme para fixar o ícone oficial do <strong>AGENDEI</strong> na tela inicial (se for para a gaveta de apps, arraste para a tela inicial) e permita Notificações e Microfone.</span>
+                  </p>
+                </>
+              )}
             </div>
             <button
               onClick={() => setIsAndroidModalOpen(false)}
