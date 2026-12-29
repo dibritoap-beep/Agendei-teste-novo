@@ -944,9 +944,12 @@ interface SponsorRecord {
   description: string;
   cta: string;
   link: string;
+  imageUrl?: string;
+  active: boolean;
   color: string;
   textColor: string;
   createdAt?: number;
+  updatedAt?: number;
 }
 
 interface SponsorStoreData {
@@ -963,35 +966,8 @@ const SPONSOR_STYLE_PRESETS: Record<string, { color: string; textColor: string }
   vinho: { color: "bg-gradient-to-r from-rose-900 to-rose-700", textColor: "text-white" },
 };
 
-const DEFAULT_SPONSORS: SponsorRecord[] = [
-  {
-    id: "sponsor_mobbrasil",
-    title: "MOBBRASIL",
-    description: "A EMPRESA PARCEIRA DO AGENDEI!",
-    cta: "Conhecer",
-    link: "https://mobbrasil.com",
-    color: SPONSOR_STYLE_PRESETS.brasil.color,
-    textColor: SPONSOR_STYLE_PRESETS.brasil.textColor,
-  },
-  {
-    id: "sponsor_agendei_pro",
-    title: "Agendei PRO",
-    description: "Remova os anúncios e tenha transcrições ilimitadas.",
-    cta: "Assinar Agora",
-    link: "https://seusite.com/pro",
-    color: SPONSOR_STYLE_PRESETS.ouro.color,
-    textColor: SPONSOR_STYLE_PRESETS.ouro.textColor,
-  },
-  {
-    id: "sponsor_home_office",
-    title: "Equipamentos para Home Office",
-    description: "Microfones e webcams com até 40% de desconto.",
-    cta: "Ver Ofertas",
-    link: "https://seusite.com/loja",
-    color: SPONSOR_STYLE_PRESETS.grafite.color,
-    textColor: SPONSOR_STYLE_PRESETS.grafite.textColor,
-  },
-];
+const DEFAULT_SPONSORS: SponsorRecord[] = [];
+const SAFE_DATA_IMAGE_REGEX = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 
 const resolveSponsorStorePath = (): string => {
   const dir = path.dirname(PUSH_STORE_FILE);
@@ -1017,7 +993,23 @@ const loadSponsorStore = (): SponsorStoreData => {
       const raw = fs.readFileSync(SPONSOR_STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       return {
-        sponsors: Array.isArray(parsed.sponsors) ? parsed.sponsors : [...DEFAULT_SPONSORS],
+        sponsors: Array.isArray(parsed.sponsors)
+          ? parsed.sponsors
+              .filter(
+                (s: SponsorRecord) =>
+                  s &&
+                  typeof s.id === 'string' &&
+                  !(
+                    s.id === 'sponsor_agendei_pro' &&
+                    /agendei\s*pro|assinar/i.test(`${s.title || ''} ${s.cta || ''}`)
+                  )
+              )
+              .map((s: SponsorRecord) => ({
+                ...s,
+                imageUrl: typeof s.imageUrl === 'string' ? s.imageUrl : '',
+                active: s.active === undefined ? true : Boolean(s.active),
+              }))
+          : [],
         adminPasswordHash: typeof parsed.adminPasswordHash === 'string' && parsed.adminPasswordHash ? parsed.adminPasswordHash : null,
       };
     }
@@ -1141,17 +1133,48 @@ const isValidHttpUrl = (rawUrl: string): boolean => {
   }
 };
 
+const sanitizeImageUrl = (raw: unknown): { ok: true; value: string } | { ok: false; error: string } => {
+  if (raw === undefined || raw === null) return { ok: true, value: '' };
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Formato de imagem inválido.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: '' };
+  if (trimmed.startsWith('data:')) {
+    if (trimmed.length > 500_000) {
+      return { ok: false, error: 'A imagem enviada é muito grande. Use uma imagem menor.' };
+    }
+    if (!SAFE_DATA_IMAGE_REGEX.test(trimmed)) {
+      return { ok: false, error: 'Formato de imagem não suportado. Use JPG, PNG, WebP ou GIF.' };
+    }
+    return { ok: true, value: trimmed };
+  }
+  if (trimmed.length > 1000 || !isValidHttpUrl(trimmed)) {
+    return { ok: false, error: 'A URL da imagem deve começar com https:// ou http://.' };
+  }
+  return { ok: true, value: trimmed };
+};
+
 const toPublicSponsor = (s: SponsorRecord) => ({
   id: s.id,
   title: s.title,
   description: s.description,
   cta: s.cta,
   link: s.link,
+  imageUrl: s.imageUrl || '',
+  active: s.active !== false,
   color: s.color,
   textColor: s.textColor,
+  createdAt: s.createdAt,
+  updatedAt: s.updatedAt,
 });
 
 const handleGetSponsors = (_req: express.Request, res: express.Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ sponsors: sponsorStore.sponsors.filter((s) => s.active !== false).map(toPublicSponsor) });
+};
+
+const handleGetAdminSponsors = (_req: express.Request, res: express.Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({ sponsors: sponsorStore.sponsors.map(toPublicSponsor) });
 };
@@ -1225,18 +1248,25 @@ const handleSponsorAdminLogout = (req: express.Request, res: express.Response) =
 };
 
 const handleCreateSponsor = (req: express.Request, res: express.Response) => {
-  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const title =
+    typeof req.body?.title === 'string'
+      ? req.body.title.trim()
+      : typeof req.body?.name === 'string'
+        ? req.body.name.trim()
+        : '';
   const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
   const cta = typeof req.body?.cta === 'string' ? req.body.cta.trim() : '';
   const link = typeof req.body?.link === 'string' ? req.body.link.trim() : '';
   const styleKey = typeof req.body?.styleKey === 'string' ? req.body.styleKey.trim() : 'brasil';
+  const active = req.body?.active === undefined ? true : Boolean(req.body.active);
+  const imageCheck = sanitizeImageUrl(req.body?.imageUrl);
 
   if (!title || title.length > 80) {
-    res.status(400).json({ error: 'Informe um título válido (até 80 caracteres).' });
+    res.status(400).json({ error: 'Informe o nome do patrocinador (até 80 caracteres).' });
     return;
   }
   if (!description || description.length > 180) {
-    res.status(400).json({ error: 'Informe uma descrição válida (até 180 caracteres).' });
+    res.status(400).json({ error: 'Informe o texto do banner (até 180 caracteres).' });
     return;
   }
   if (!cta || cta.length > 40) {
@@ -1247,17 +1277,25 @@ const handleCreateSponsor = (req: express.Request, res: express.Response) => {
     res.status(400).json({ error: 'Informe um link válido começando com https:// ou http://.' });
     return;
   }
+  if ('error' in imageCheck) {
+    res.status(400).json({ error: imageCheck.error });
+    return;
+  }
 
   const preset = SPONSOR_STYLE_PRESETS[styleKey] || SPONSOR_STYLE_PRESETS.brasil;
+  const now = Date.now();
   const newSponsor: SponsorRecord = {
-    id: `sponsor_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    id: `sponsor_${now.toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
     title,
     description,
     cta,
     link,
+    imageUrl: imageCheck.value,
+    active,
     color: preset.color,
     textColor: preset.textColor,
-    createdAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
   };
 
   try {
@@ -1267,6 +1305,87 @@ const handleCreateSponsor = (req: express.Request, res: express.Response) => {
   } catch (err) {
     console.error('Erro ao salvar patrocinador:', err);
     res.status(500).json({ error: 'Erro ao salvar patrocinador.' });
+  }
+};
+
+const handleUpdateSponsor = (req: express.Request, res: express.Response) => {
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    res.status(400).json({ error: 'Identificador de patrocinador inválido.' });
+    return;
+  }
+  const existing = sponsorStore.sponsors.find((s) => s.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'Patrocinador não encontrado.' });
+    return;
+  }
+
+  const nextTitle =
+    req.body?.title !== undefined
+      ? (typeof req.body.title === 'string' ? req.body.title.trim() : '')
+      : req.body?.name !== undefined
+        ? (typeof req.body.name === 'string' ? req.body.name.trim() : '')
+        : existing.title;
+  const nextDescription =
+    req.body?.description !== undefined
+      ? (typeof req.body.description === 'string' ? req.body.description.trim() : '')
+      : existing.description;
+  const nextCta =
+    req.body?.cta !== undefined
+      ? (typeof req.body.cta === 'string' ? req.body.cta.trim() : '')
+      : existing.cta;
+  const nextLink =
+    req.body?.link !== undefined
+      ? (typeof req.body.link === 'string' ? req.body.link.trim() : '')
+      : existing.link;
+  const nextActive = req.body?.active !== undefined ? Boolean(req.body.active) : existing.active !== false;
+  const imageCheck =
+    req.body?.imageUrl !== undefined
+      ? sanitizeImageUrl(req.body.imageUrl)
+      : ({ ok: true, value: existing.imageUrl || '' } as const);
+
+  if (!nextTitle || nextTitle.length > 80) {
+    res.status(400).json({ error: 'Informe o nome do patrocinador (até 80 caracteres).' });
+    return;
+  }
+  if (!nextDescription || nextDescription.length > 180) {
+    res.status(400).json({ error: 'Informe o texto do banner (até 180 caracteres).' });
+    return;
+  }
+  if (!nextCta || nextCta.length > 40) {
+    res.status(400).json({ error: 'Informe o texto do botão (até 40 caracteres).' });
+    return;
+  }
+  if (!nextLink || nextLink.length > 500 || !isValidHttpUrl(nextLink)) {
+    res.status(400).json({ error: 'Informe um link válido começando com https:// ou http://.' });
+    return;
+  }
+  if ('error' in imageCheck) {
+    res.status(400).json({ error: imageCheck.error });
+    return;
+  }
+
+  const styleKey = typeof req.body?.styleKey === 'string' ? req.body.styleKey.trim() : '';
+  const preset = styleKey && SPONSOR_STYLE_PRESETS[styleKey] ? SPONSOR_STYLE_PRESETS[styleKey] : null;
+
+  existing.title = nextTitle;
+  existing.description = nextDescription;
+  existing.cta = nextCta;
+  existing.link = nextLink;
+  existing.imageUrl = imageCheck.value;
+  existing.active = nextActive;
+  if (preset) {
+    existing.color = preset.color;
+    existing.textColor = preset.textColor;
+  }
+  existing.updatedAt = Date.now();
+
+  try {
+    saveSponsorStore();
+    res.json({ success: true, sponsor: toPublicSponsor(existing) });
+  } catch (err) {
+    console.error('Erro ao atualizar patrocinador:', err);
+    res.status(500).json({ error: 'Erro ao atualizar patrocinador.' });
   }
 };
 
@@ -1307,8 +1426,17 @@ app.post("/sponsors/admin/login", handleSponsorAdminLogin);
 app.post("/api/sponsors/admin/logout", handleSponsorAdminLogout);
 app.post("/sponsors/admin/logout", handleSponsorAdminLogout);
 
+app.get("/api/sponsors/admin/list", requireSponsorAdmin, handleGetAdminSponsors);
+app.get("/sponsors/admin/list", requireSponsorAdmin, handleGetAdminSponsors);
+
 app.post("/api/sponsors", requireSponsorAdmin, handleCreateSponsor);
 app.post("/sponsors", requireSponsorAdmin, handleCreateSponsor);
+
+app.put("/api/sponsors/:id", requireSponsorAdmin, handleUpdateSponsor);
+app.put("/sponsors/:id", requireSponsorAdmin, handleUpdateSponsor);
+
+app.patch("/api/sponsors/:id", requireSponsorAdmin, handleUpdateSponsor);
+app.patch("/sponsors/:id", requireSponsorAdmin, handleUpdateSponsor);
 
 app.delete("/api/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);
 app.delete("/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);

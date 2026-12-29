@@ -13,6 +13,7 @@ export interface Appointment {
   isEnded?: boolean;
   endedAt?: string;
   reminders?: number[]; // Array of minutes before the event
+  pushAlert?: boolean;
   callAlert?: boolean;
 }
 
@@ -40,7 +41,10 @@ export interface Sponsor {
   description: string;
   cta: string;
   link: string;
+  imageUrl?: string;
+  active?: boolean;
   color: string;
   textColor: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
-

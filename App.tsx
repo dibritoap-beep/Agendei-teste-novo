@@ -11,7 +11,7 @@ import Markdown from 'react-markdown';
 import { db } from './src/lib/firebase';
 import { updateDoc, deleteDoc, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { 
-  NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Palette, FileText, LifeBuoy, KeyRound, MessageCircle
+  NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Palette, FileText, LifeBuoy, KeyRound, MessageCircle, Lock
 } from 'lucide-react';
 import { getHolidayForDate, syncHolidaysWithAppointments } from './src/utils/holidays';
 import { 
@@ -40,6 +40,7 @@ import { DayCardsFullscreenModal } from './src/components/DayCardsFullscreenModa
 import { getAppointmentEndMs, getAppointmentStatusInfo } from './src/utils/appointmentStatus';
 import { formatMeetingMinutes } from './src/utils/minutesFormat';
 import { requestMicrophoneOnFirstOpen, requestMicrophoneOnInstall } from './src/utils/microphonePermission';
+import { SponsorAdminView } from './src/components/SponsorAdminView';
 
 const DEFAULT_REMINDERS: number[] = [1440, 120, 60];
 
@@ -99,11 +100,9 @@ const App: React.FC = () => {
   const [activeAppointmentId, setActiveAppointmentId] = useState<string | null>(null);
   const selectedLang = LANGUAGES[0];
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
-  const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
   const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
-  const [manualForm, setManualForm] = useState<{title: string, date: string, time: string, duration: number, description: string, reminders: number[], callAlert: boolean, location: string, category: string}>({ title: '', date: format(selectedDate, 'yyyy-MM-dd'), time: '09:00', duration: 30, description: '', reminders: [...DEFAULT_REMINDERS], callAlert: false, location: '', category: 'Geral' });
+  const [manualForm, setManualForm] = useState<{title: string, date: string, time: string, duration: number, description: string, reminders: number[], pushAlert: boolean, callAlert: boolean, location: string, category: string}>({ title: '', date: format(selectedDate, 'yyyy-MM-dd'), time: '09:00', duration: 30, description: '', reminders: [...DEFAULT_REMINDERS], pushAlert: true, callAlert: false, location: '', category: 'Geral' });
   const [deleteConfirmation, setDeleteConfirmation] = useState<{type: 'appointment' | 'report' | 'all_data' | 'mirror', id: string} | null>(null);
-  const [isPro, setIsPro] = useState(false); // Simulando estado de usuário free/pro
   const [recordingTimer, setRecordingTimer] = useState<{id: string, time: number, isRecording: boolean} | null>(null);
   const [activeTab, setActiveTab] = useState('home');
   const [mirrorId, setMirrorId] = useState<string | null>(() => {
@@ -115,6 +114,7 @@ const App: React.FC = () => {
   });
   const [isMirrorModalOpen, setIsMirrorModalOpen] = useState(false);
   const [isCalendarDayOpen, setIsCalendarDayOpen] = useState(false);
+  const [isSponsorAdminOpen, setIsSponsorAdminOpen] = useState(false);
   const [statusNow, setStatusNow] = useState<Date>(() => new Date());
 
   // Atualiza automaticamente o status e a cor do cartão assim que o horário chega
@@ -425,6 +425,9 @@ const App: React.FC = () => {
         },
         timeStr: 'Agora'
       });
+      window.history.replaceState({}, '', window.location.pathname);
+    } else if (params.get('tab') === 'settings') {
+      setActiveTab('settings');
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, []);
@@ -955,6 +958,12 @@ const App: React.FC = () => {
           return;
         }
 
+        const pushEnabled = app.pushAlert !== false;
+        const callEnabled = !!app.callAlert;
+        if (!pushEnabled && !callEnabled) {
+          return;
+        }
+
         // 1. Disparo no horário programado do compromisso (janela de 0 a -2 min)
         const atTimeId = `${app.id}_${app.date}_${normalizedTime}_0`;
         if (diffMinutes <= 0 && diffMinutes >= -2 && !notified[atTimeId]) {
@@ -962,24 +971,25 @@ const App: React.FC = () => {
 
           if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator) {
             navigator.serviceWorker.ready.then(registration => {
-              registration.showNotification(`AGENDEI - ${app.title}`, {
+              registration.showNotification(`${callEnabled ? '📞 CHAMADA: ' : 'AGENDEI - '}${app.title}`, {
                 body: message,
                 icon: '/icon-192.png',
                 badge: '/icon-192.png',
-                vibrate: app.callAlert ? [600, 200, 600, 200, 600] : [300, 150, 300],
+                vibrate: callEnabled ? [600, 200, 600, 200, 600] : [300, 150, 300],
                 tag: `agendei-${app.id}-at_time-${app.date}_${normalizedTime}`,
                 renotify: true,
                 requireInteraction: true,
                 data: {
                   url: window.location.origin,
-                  callAlert: app.callAlert
+                  callAlert: callEnabled
                 }
               } as any);
             }).catch(e => console.error("Notification at-time error:", e));
           }
 
-          if (app.callAlert) {
+          if (callEnabled) {
             setIncomingCall({ app, timeStr: 'Agora' });
+            if (pushEnabled) playNotificationSound();
           } else {
             setActiveReminder({ title: app.title, timeStr: 'Agora' });
             playNotificationSound();
@@ -1004,24 +1014,24 @@ const App: React.FC = () => {
             
             if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator) {
               navigator.serviceWorker.ready.then(registration => {
-                registration.showNotification('AGENDEI - Lembrete', {
+                registration.showNotification(callEnabled ? `📞 CHAMADA: ${app.title}` : 'AGENDEI - Lembrete', {
                   body: message,
                   icon: '/icon-192.png',
                   badge: '/icon-192.png',
-                  vibrate: app.callAlert ? [600, 200, 600, 200, 600] : [200, 100, 200],
+                  vibrate: callEnabled ? [600, 200, 600, 200, 600] : [200, 100, 200],
                   tag: `agendei-${app.id}-rem_${reminderMinutes}-${app.date}_${normalizedTime}`,
                   renotify: true,
                   data: {
                     url: window.location.origin,
-                    callAlert: app.callAlert
+                    callAlert: callEnabled
                   }
                 } as any);
               }).catch(e => console.error("Notification reminder error:", e));
             }
             
-            // Disparo na tela: se callAlert for verdadeiro, simula chamada; caso contrário apenas alerta normal
-            if (app.callAlert) {
+            if (callEnabled) {
               setIncomingCall({ app, timeStr });
+              if (pushEnabled) playNotificationSound();
             } else {
               setActiveReminder({ title: app.title, timeStr });
               playNotificationSound();
@@ -1053,6 +1063,7 @@ const App: React.FC = () => {
       reminders: Array.isArray(appData.reminders)
         ? appData.reminders.filter(r => [1440, 120, 60].includes(r))
         : [...DEFAULT_REMINDERS],
+      pushAlert: appData.pushAlert !== false,
       callAlert: appData.callAlert || false
     };
     
@@ -1085,14 +1096,18 @@ const App: React.FC = () => {
       setSelectedDate(new Date(appData.date + 'T12:00:00')); // Use T12:00:00 to avoid timezone shifts
     }
 
-    // Garante assinatura Push ativa e sincroniza imediatamente o compromisso no servidor (gesto do usuário)
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
-      registerPushNotifications(rarbDeviceId).then((res) => {
-        if (res.success) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      }).catch(() => {});
+    // Garante assinatura Push ativa (quando algum aviso foi escolhido) e sincroniza imediatamente com o servidor
+    if (newApp.pushAlert !== false || newApp.callAlert) {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
+        registerPushNotifications(rarbDeviceId).then((res) => {
+          if (res.success) {
+            setIsPushSubscribed(true);
+            syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    } else {
+      syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
     }
   };
 
@@ -1103,13 +1118,18 @@ const App: React.FC = () => {
     appointmentsRef.current = nextAppointments;
     setAppointments(nextAppointments);
 
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
-      registerPushNotifications(rarbDeviceId).then((res) => {
-        if (res.success) {
-          setIsPushSubscribed(true);
-          syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
-        }
-      }).catch(() => {});
+    const updatedItem = nextAppointments.find(app => app.id === id);
+    if (!updatedItem || updatedItem.pushAlert !== false || updatedItem.callAlert) {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission !== 'denied') {
+        registerPushNotifications(rarbDeviceId).then((res) => {
+          if (res.success) {
+            setIsPushSubscribed(true);
+            syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    } else {
+      syncPushSchedule(appointmentsRef.current, rarbDeviceId).catch(() => {});
     }
 
     // Sync to Firestore if mirroring is active
@@ -1192,6 +1212,7 @@ const App: React.FC = () => {
       reminders: Array.isArray(app.reminders)
         ? app.reminders.filter(r => [1440, 120, 60].includes(r))
         : [...DEFAULT_REMINDERS],
+      pushAlert: app.pushAlert !== false,
       callAlert: app.callAlert || false,
       location: app.location || '',
       category: app.category || 'Geral'
@@ -1208,6 +1229,7 @@ const App: React.FC = () => {
       duration: 30, 
       description: '', 
       reminders: [...DEFAULT_REMINDERS], 
+      pushAlert: true,
       callAlert: false, 
       location: '', 
       category: 'Geral' 
@@ -1227,6 +1249,7 @@ const App: React.FC = () => {
         duration: manualForm.duration,
         description: manualForm.description.toUpperCase(),
         reminders: manualForm.reminders,
+        pushAlert: manualForm.pushAlert,
         callAlert: manualForm.callAlert,
         location: manualForm.location.toUpperCase(),
         category: manualForm.category
@@ -1239,6 +1262,7 @@ const App: React.FC = () => {
         duration: manualForm.duration,
         description: manualForm.description.toUpperCase(),
         reminders: manualForm.reminders,
+        pushAlert: manualForm.pushAlert,
         callAlert: manualForm.callAlert,
         location: manualForm.location.toUpperCase(),
         category: manualForm.category
@@ -2122,15 +2146,6 @@ _Enviado via AGENDEI_`.trim();
         <h1 className="text-[46px] sm:text-[58px] font-black logo-executive leading-none tracking-tighter text-center mt-2 text-[#FDD835]">AGENDEI</h1>
         <p className="text-[10.5px] sm:text-[11.5px] font-black text-white uppercase tracking-[0.3em] sm:tracking-[0.4em] mt-1.5 text-center">Agenda Inteligente</p>
 
-        {!isPro && (
-          <button 
-            onClick={() => setIsSubscriptionModalOpen(true)}
-            className="absolute top-4 left-0 sm:left-2 flex items-center gap-1 sm:gap-1.5 px-3 py-2 bg-[#FDD835] rounded-full text-[9px] font-black text-black uppercase tracking-widest hover:bg-white transition-all shadow-[0_0_15px_rgba(253,216,53,0.5)] animate-pulse"
-          >
-            <Sparkles size={14} /> Assinar Agora
-          </button>
-        )}
-
         <div className="absolute top-4 right-0 sm:right-2 flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
@@ -2156,11 +2171,7 @@ _Enviado via AGENDEI_`.trim();
 
       {activeTab === 'home' ? (
         <main className="space-y-4 animate-in fade-in duration-500">
-          {!isPro && (
-            <section className="animate-in fade-in slide-in-from-top-4 duration-700">
-              <AdBanner />
-            </section>
-          )}
+          <AdBanner />
 
           <section className="animate-in fade-in slide-in-from-bottom-4 duration-700">
             <CalendarView 
@@ -2577,19 +2588,6 @@ _Enviado via AGENDEI_`.trim();
            </div>
            
            <div className="space-y-6">
-             <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
-                <h3 className="text-[11px] font-black text-[#FDD835] uppercase mb-4 tracking-widest">Conta</h3>
-                <div className="flex justify-between items-center bg-[#112240] p-4 rounded-xl">
-                  <div>
-                    <p className="text-sm font-bold text-white uppercase">Plano Pro</p>
-                    <p className="text-[10px] text-white/50 uppercase">{isPro ? 'Ativo' : 'Não Assinante'}</p>
-                  </div>
-                  {!isPro && (
-                    <button onClick={() => setIsSubscriptionModalOpen(true)} className="px-4 py-2 bg-[#FDD835] text-black text-[10px] font-black uppercase rounded-lg">Assinar</button>
-                  )}
-                </div>
-              </div>
-              
               <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
                 <ThemeSelector currentTheme={currentTheme} onSelectTheme={handleSelectTheme} />
              </div>
@@ -2623,37 +2621,10 @@ _Enviado via AGENDEI_`.trim();
                   )}
                 </div>
 
-                <div className="bg-[#0A1526] p-3 rounded-xl border border-white/5 flex flex-col gap-2">
-                  <div className="flex items-center justify-between">
-                    <p className="text-[10px] font-bold text-white/80 uppercase">Testar Aviso com Celular Bloqueado:</p>
-                    <span className="text-[8px] text-[#FDD835] font-mono font-bold bg-[#FDD835]/10 px-1.5 py-0.5 rounded">Disparo em 5s</span>
-                  </div>
-                  <p className="text-[9px] text-white/50 leading-relaxed">
-                    Clique em um botão abaixo, <strong>bloqueie a tela do celular imediatamente</strong> ou saia do navegador. O aviso surgirá no topo em 5 segundos.
-                  </p>
-                  <div className="flex items-center gap-2 flex-wrap pt-1">
-                    <button
-                      onClick={() => handleTestBackgroundPush(false)}
-                      className="px-3 py-2 bg-[#1A2B4C] hover:bg-[#233559] text-white text-[9.5px] font-black uppercase rounded-lg border border-white/10 transition-all flex items-center gap-1.5 active:scale-95 shadow-sm"
-                    >
-                      <Bell size={13} className="text-[#FDD835]" />
-                      Testar Aviso Push (5s)
-                    </button>
-                    <button
-                      onClick={() => handleTestBackgroundPush(true)}
-                      className="px-3 py-2 bg-[#1A2B4C] hover:bg-[#233559] text-[#FDD835] text-[9.5px] font-black uppercase rounded-lg border border-[#FDD835]/30 transition-all flex items-center gap-1.5 active:scale-95 shadow-sm"
-                    >
-                      <PhoneCall size={13} className="text-[#FDD835]" />
-                      Testar Ligação Push (5s)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="mt-3 p-3 bg-white/5 rounded-xl border border-white/10 text-[9px] text-white/60 space-y-1">
+                <div className="p-3 bg-white/5 rounded-xl border border-white/10 text-[9px] text-white/60 space-y-1">
                   <p className="font-bold text-[#FDD835] uppercase text-[9.5px]">📱 Como garantir que o celular receba com o app fechado:</p>
                   <p>• <strong>No Android:</strong> Confirme que as notificações do navegador (Chrome) estão permitidas e que o app não está em "Otimização restrita de bateria".</p>
                   <p>• <strong>No iPhone (iOS):</strong> É obrigatório adicionar à Tela de Início (Compartilhar ➔ "Adicionar à Tela de Início") para receber notificações em segundo plano (requer iOS 16.4+).</p>
-                  <p>• <strong>Na Vercel:</strong> O Cron Job periódico foi adicionado no <code className="text-[#FDD835]">vercel.json</code> para verificar os lembretes a cada minuto automaticamente.</p>
                 </div>
              </div>
 
@@ -2689,27 +2660,20 @@ _Enviado via AGENDEI_`.trim();
                 </div>
              </div>
              
-             <div className="glass-panel p-5 rounded-2xl border-2 border-white/5">
-                <h3 className="text-[11px] font-black text-[#FDD835] uppercase mb-4 tracking-widest">Suporte</h3>
-                <div className="flex justify-between items-center gap-3 bg-[#112240] p-4 rounded-xl">
-                  <div>
-                    <p className="text-sm font-bold text-white uppercase">Atendimento WhatsApp</p>
-                    <p className="text-[10px] text-white/50 uppercase">
-                      {rarbInstallationNumber
-                        ? `Agendei • Instalação #${rarbInstallationNumber}`
-                        : `Agendei • ID ${rarbDeviceId.slice(0, 14)}`}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleOpenSupport}
-                    disabled={isOpeningSupport}
-                    className="px-4 py-2 bg-[#1A2B4C] border border-[#FDD835]/40 text-[#FDD835] hover:bg-[#FDD835] hover:text-black text-[10px] font-black uppercase rounded-lg transition-all shadow-md flex items-center gap-1.5 flex-shrink-0 disabled:opacity-60"
-                  >
-                    <MessageCircle size={13} />
-                    <span>{isOpeningSupport ? 'Abrindo...' : 'Suporte'}</span>
-                  </button>
+             <div className="glass-panel px-5 py-3.5 rounded-2xl border border-white/5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Lock size={14} className="text-white/40 shrink-0" />
+                  <span className="text-[11px] font-bold text-white/60 uppercase tracking-wider truncate">
+                    Área do administrador
+                  </span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSponsorAdminOpen(true)}
+                  className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-white/75 hover:text-white text-[9.5px] font-black uppercase tracking-wider rounded-lg transition-all shrink-0"
+                >
+                  Acessar
+                </button>
              </div>
 
              <div className="glass-panel p-5 rounded-2xl border-2 border-red-500/20">
@@ -2719,6 +2683,12 @@ _Enviado via AGENDEI_`.trim();
            </div>
         </main>
       ) : null}
+
+      {isSponsorAdminOpen && (
+        <div className="fixed inset-0 z-[5500] bg-[#0A1931]/95 backdrop-blur-sm overflow-y-auto p-4 sm:p-6 animate-in fade-in duration-200">
+          <SponsorAdminView embedded onClose={() => setIsSponsorAdminOpen(false)} />
+        </div>
+      )}
 
       {activeReminder && (
         <div className="fixed inset-0 z-[1000] flex items-center justify-center p-6 animate-in fade-in duration-300">
@@ -2918,22 +2888,49 @@ _Enviado via AGENDEI_`.trim();
               
               <div className="space-y-2">
                 <label className="text-[9px] font-black text-blue-200 uppercase tracking-widest ml-1 flex items-center gap-1">
-                  <PhoneCall size={10} /> Alerta de Ligação
+                  <Bell size={10} /> Como deseja ser avisado?
                 </label>
-                <button
-                  type="button"
-                  onClick={() => setManualForm(prev => ({ ...prev, callAlert: !prev.callAlert }))}
-                  className={`w-full py-3 rounded-xl border-2 flex items-center justify-center gap-2 text-[10px] font-bold uppercase transition-all ${
-                    manualForm.callAlert 
-                      ? 'border-[#EF5350] bg-[#EF5350]/10 text-[#EF5350]' 
-                      : 'border-[#233559] bg-[#1A2B4C] text-white/85 hover:border-[#FDD835]/50'
-                  }`}
-                >
-                  <PhoneCall size={14} className={manualForm.callAlert ? 'animate-pulse' : ''} />
-                  {manualForm.callAlert ? 'Ligação Ativa nos Avisos Programados' : 'Simular Ligação nos Avisos Programados'}
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { key: 'push', label: 'Aviso Push', pushAlert: true, callAlert: false },
+                    { key: 'call', label: 'Ligação Push', pushAlert: false, callAlert: true },
+                    { key: 'both', label: 'Os dois', pushAlert: true, callAlert: true },
+                    { key: 'none', label: 'Nenhum', pushAlert: false, callAlert: false },
+                  ].map(opt => {
+                    const selected =
+                      manualForm.pushAlert === opt.pushAlert &&
+                      manualForm.callAlert === opt.callAlert;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() =>
+                          setManualForm(prev => ({
+                            ...prev,
+                            pushAlert: opt.pushAlert,
+                            callAlert: opt.callAlert,
+                          }))
+                        }
+                        className={`py-2.5 px-3 rounded-xl border-2 flex items-center justify-center gap-1.5 text-[9.5px] font-black uppercase transition-all ${
+                          selected
+                            ? opt.key === 'call'
+                              ? 'border-[#EF5350] bg-[#EF5350]/15 text-[#EF5350]'
+                              : opt.key === 'none'
+                                ? 'border-white/40 bg-white/10 text-white'
+                                : 'border-[#FDD835] bg-[#FDD835] text-black shadow-md'
+                            : 'border-[#233559] bg-[#112240] text-white/80 hover:border-[#FDD835]/50'
+                        }`}
+                      >
+                        {opt.key === 'call' && <PhoneCall size={12} />}
+                        {opt.key === 'push' && <Bell size={12} />}
+                        {opt.key === 'both' && <Bell size={12} />}
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
                 <p className="text-[8.5px] text-white/50 ml-1 italic leading-tight">
-                  Quando ativado, o aplicativo simula chamada de voz no horário dos avisos programados (24h, 2h ou 1h).
+                  Escolha como receber os avisos nas antecedências marcadas (24h, 2h e 1h) e no horário do compromisso.
                 </p>
               </div>
               
@@ -2946,58 +2943,6 @@ _Enviado via AGENDEI_`.trim();
                 )}
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {isSubscriptionModalOpen && (
-        <div className="fixed inset-0 z-[500] flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-300">
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsSubscriptionModalOpen(false)}></div>
-          <div className="bg-[#1A2B4C] rounded-[2rem] sm:rounded-[2.5rem] p-6 sm:p-10 w-full max-w-sm relative shadow-2xl border-t-8 border-t-[#FDD835] text-center">
-            <div className="w-20 h-20 bg-[#FDD835]/10 rounded-full flex items-center justify-center mx-auto mb-6">
-              <Sparkles size={32} className="text-[#FDD835]" />
-            </div>
-            <h3 className="text-2xl font-black uppercase text-white mb-2">Plano Pro</h3>
-            <p className="text-blue-200 text-sm font-medium mb-6">
-              Desbloqueie todos os recursos e remova os anúncios.
-            </p>
-            
-            <div className="bg-[#0A1931] rounded-2xl p-6 mb-8 border-2 border-[#FDD835]/30">
-              <div className="text-[10px] font-black text-[#FDD835] uppercase tracking-widest mb-1">Assinatura Mensal</div>
-              <div className="text-4xl font-black text-white">R$ 9,90</div>
-              <div className="text-[10px] text-white/40 font-bold mt-1">COBRADO MENSALMENTE</div>
-              
-              <ul className="mt-6 space-y-3 text-left">
-                <li className="flex items-center gap-2 text-[10px] font-bold text-white uppercase">
-                  <Check size={12} className="text-[#FDD835]" /> Gravações Ilimitadas
-                </li>
-                <li className="flex items-center gap-2 text-[10px] font-bold text-white uppercase">
-                  <Check size={12} className="text-[#FDD835]" /> Sem Anúncios
-                </li>
-                <li className="flex items-center gap-2 text-[10px] font-bold text-white uppercase">
-                  <Check size={12} className="text-[#FDD835]" /> Suporte Prioritário
-                </li>
-              </ul>
-            </div>
-
-            <div className="flex flex-col gap-3">
-              <button 
-                onClick={() => {
-                  setIsPro(true);
-                  setIsSubscriptionModalOpen(false);
-                  alert('Parabéns! Você agora é um usuário PRO.');
-                }}
-                className="w-full bg-[#FDD835] py-5 rounded-2xl text-[11px] font-black uppercase tracking-widest text-black shadow-lg hover:bg-white transition-all"
-              >
-                Assinar Agora
-              </button>
-              <button 
-                onClick={() => setIsSubscriptionModalOpen(false)}
-                className="w-full py-2 text-[9px] font-black uppercase tracking-widest text-white/40 hover:text-white transition-all"
-              >
-                Talvez mais tarde
-              </button>
-            </div>
           </div>
         </div>
       )}

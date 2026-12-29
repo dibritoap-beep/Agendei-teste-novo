@@ -398,8 +398,14 @@ export function buildAppointmentPushItems(
     const appTimestamp = parseAppointmentTimestamp(app.date, app.time);
     if (!Number.isFinite(appTimestamp)) continue;
 
+    const pushEnabled = app.pushAlert !== false;
+    const callEnabled = !!app.callAlert;
+    if (!pushEnabled && !callEnabled) {
+      continue;
+    }
+
     const normalizedTime = formatNormalizedTime(app.time);
-    const titlePrefix = app.callAlert ? '📞 CHAMADA: ' : 'AGENDEI - ';
+    const titlePrefix = callEnabled ? '📞 CHAMADA: ' : 'AGENDEI - ';
     const locationPart = app.location ? ` • Local: ${app.location}` : '';
     const descPart = app.description ? ` • ${app.description}` : '';
 
@@ -410,7 +416,7 @@ export function buildAppointmentPushItems(
         targetTimestamp: appTimestamp,
         title: `${titlePrefix}${app.title}`,
         body: `Compromisso agora às ${normalizedTime}${locationPart}${descPart}`,
-        callAlert: !!app.callAlert,
+        callAlert: callEnabled,
         appointmentId: app.id,
         kind: 'at_time',
         tag: `agendei-${app.id}-at_time-${app.date}_${normalizedTime}`,
@@ -436,7 +442,7 @@ export function buildAppointmentPushItems(
         targetTimestamp,
         title: `${titlePrefix}${app.title}`,
         body: `Lembrete: começa em ${timeStr} (${normalizedTime})${locationPart}`,
-        callAlert: !!app.callAlert,
+        callAlert: callEnabled,
         appointmentId: app.id,
         kind: 'reminder',
         tag: `agendei-${app.id}-rem_${reminderMinutes}-${app.date}_${normalizedTime}`,
