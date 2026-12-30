@@ -27,6 +27,8 @@ export interface WorkerEnv {
   VAPID_SUBJECT?: string;
   CRON_SECRET?: string;
   SPONSORS_ADMIN_PASSWORD?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
   ASSETS?: AssetsBinding;
   PUSH_SCHEDULER: DurableObjectNamespace;
 }
@@ -167,6 +169,230 @@ const MAX_AUTH_ATTEMPTS = 10;
 const PBKDF2_ITERATIONS = 100_000;
 const SAFE_DATA_IMAGE_REGEX = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 const SPONSOR_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const PAINEL_RARB_URL = "https://painel-rarb-coding.railton-brito-mcp.workers.dev";
+const PAINEL_APP_SLUG = "agendei";
+const PAINEL_APP_NAME = "Agendei";
+const REGISTRATION_OTP_TTL_MS = 10 * 60 * 1000;
+const REGISTRATION_RESEND_COOLDOWN_MS = 60 * 1000;
+const REGISTRATION_MAX_VERIFY_ATTEMPTS = 5;
+const REGISTRATION_RATE_WINDOW_MS = 15 * 60 * 1000;
+const REGISTRATION_MAX_REQUESTS_PER_WINDOW = 8;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+interface RegistrationOtpRow {
+  device_id: string;
+  email: string;
+  name: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  device_label: string;
+  code_hash: string;
+  salt: string;
+  expires_at: number;
+  attempts: number;
+  created_at: number;
+  resend_available_at: number;
+}
+
+interface UserRegistrationRow {
+  device_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  device_label: string;
+  installation_number: number | null;
+  painel_synced: number;
+  verified_at: string;
+  updated_at: number;
+}
+
+const escapeHtml = (input: string): string =>
+  input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const isValidEmail = (email: string): boolean =>
+  email.length >= 5 && email.length <= 160 && EMAIL_REGEX.test(email);
+
+const normalizePhoneDigits = (raw: string): string => raw.replace(/\D/g, "");
+
+const formatPhoneDisplay = (raw: string): string => {
+  const digits = normalizePhoneDigits(raw);
+  if (digits.length === 11) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+  return raw.trim().slice(0, 24);
+};
+
+const maskEmail = (email: string): string => {
+  const atIdx = email.indexOf("@");
+  if (atIdx <= 0) return "***";
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+  if (local.length <= 2) return `${local[0] || "*"}***@${domain}`;
+  return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
+};
+
+const generateOtpCode = (): string => {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return String(arr[0] % 1_000_000).padStart(6, "0");
+};
+
+const hashOtpCode = async (code: string, saltHex: string): Promise<string> => {
+  const data = new TextEncoder().encode(`${saltHex}:${code}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return toHex(new Uint8Array(digest));
+};
+
+const verifyOtpCodeHash = async (code: string, saltHex: string, expectedHex: string): Promise<boolean> => {
+  const actualHex = await hashOtpCode(code, saltHex);
+  const a = fromHex(actualHex);
+  const b = fromHex(expectedHex);
+  if (!a || !b) return false;
+  return timingSafeEqualBytes(a, b);
+};
+
+const sendOtpEmailViaResend = async (
+  env: WorkerEnv,
+  params: { toEmail: string; name: string; code: string }
+): Promise<{ ok: true } | { ok: false; status: number; code?: string; error: string }> => {
+  const apiKey = (env.RESEND_API_KEY || "").trim();
+  const fromEmail = (env.EMAIL_FROM || "").trim();
+
+  if (!apiKey || !fromEmail) {
+    return {
+      ok: false,
+      status: 503,
+      code: "EMAIL_NOT_CONFIGURED",
+      error:
+        "O envio de e-mail ainda não está configurado neste servidor. Configure RESEND_API_KEY e EMAIL_FROM no Cloudflare para enviar o código de confirmação.",
+    };
+  }
+
+  const safeName = escapeHtml(params.name.split(/\s+/)[0] || params.name);
+  const safeCode = escapeHtml(params.code);
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; background-color: #0A1931; color: #FFFFFF; padding: 32px 20px;">
+      <div style="max-width: 480px; margin: 0 auto; background-color: #112240; border: 2px solid #FDD835; border-radius: 20px; padding: 28px; text-align: center;">
+        <h1 style="margin: 0 0 8px; color: #FDD835; font-size: 28px; letter-spacing: 2px;">AGENDEI</h1>
+        <p style="margin: 0 0 20px; color: #CBD5E1; font-size: 13px; text-transform: uppercase; letter-spacing: 2px;">Confirmação de Cadastro</p>
+        <p style="margin: 0 0 18px; color: #FFFFFF; font-size: 15px; line-height: 1.5;">
+          Olá, <strong>${safeName}</strong>!<br/>Use o código abaixo para confirmar seu e-mail e liberar o aplicativo neste aparelho:
+        </p>
+        <div style="display: inline-block; background-color: #0A1931; border: 2px solid #FDD835; border-radius: 14px; padding: 14px 28px; margin: 8px 0 18px;">
+          <span style="font-size: 32px; font-weight: 900; letter-spacing: 8px; color: #FDD835;">${safeCode}</span>
+        </div>
+        <p style="margin: 0; color: #94A3B8; font-size: 12px; line-height: 1.4;">
+          Este código expira em <strong>10 minutos</strong>.<br/>Se você não solicitou este cadastro, pode ignorar este e-mail.
+        </p>
+      </div>
+    </div>
+  `;
+
+  try {
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [params.toEmail],
+        subject: `Seu código de confirmação do Agendei: ${params.code}`,
+        html,
+        text: `Olá, ${params.name}! Seu código de confirmação do Agendei é: ${params.code}. Ele expira em 10 minutos.`,
+      }),
+    });
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: 502,
+        code: "EMAIL_SEND_FAILED",
+        error: "Não foi possível enviar o e-mail de confirmação agora. Confira o endereço digitado e tente novamente.",
+      };
+    }
+
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      code: "EMAIL_SEND_FAILED",
+      error: "Erro de comunicação ao enviar o e-mail de confirmação. Tente novamente em instantes.",
+    };
+  }
+};
+
+const registerInstallationInPainel = async (payload: {
+  device_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  device_label: string;
+  verified_at: string;
+}): Promise<{ synced: boolean; installation_number: number | null; data: Record<string, unknown> | null }> => {
+  const richLabel = `${payload.name} • ${payload.device_model} (${payload.device_os}) • ${payload.phone}`.slice(0, 120);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const resp = await fetch(`${PAINEL_RARB_URL}/api/client/activate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        app_slug: PAINEL_APP_SLUG,
+        app_name: PAINEL_APP_NAME,
+        device_id: payload.device_id,
+        device_label: richLabel,
+        accessed_at: payload.verified_at,
+        activation_code: "",
+        user_name: payload.name,
+        user_email: payload.email,
+        user_phone: payload.phone,
+        device_os: payload.device_os,
+        device_model: payload.device_model,
+        name: payload.name,
+        email: payload.email,
+        phone: payload.phone,
+        os: payload.device_os,
+        platform: payload.device_os,
+      }),
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      return { synced: false, installation_number: null, data: null };
+    }
+    const installationNumber =
+      typeof data.installation_number === "number" ? data.installation_number : null;
+    return {
+      synced: resp.ok || typeof data.allowed === "boolean",
+      installation_number: installationNumber,
+      data,
+    };
+  } catch {
+    return { synced: false, installation_number: null, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 const toHex = (bytes: Uint8Array): string =>
   Array.from(bytes)
@@ -361,6 +587,39 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
           expires_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sponsor_auth_attempts (
+          client_key TEXT PRIMARY KEY,
+          count INTEGER NOT NULL,
+          reset_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS registration_otps (
+          device_id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          name TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          device_os TEXT NOT NULL,
+          device_model TEXT NOT NULL,
+          device_label TEXT NOT NULL,
+          code_hash TEXT NOT NULL,
+          salt TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          resend_available_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_registrations (
+          device_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          device_os TEXT NOT NULL,
+          device_model TEXT NOT NULL,
+          device_label TEXT NOT NULL,
+          installation_number INTEGER,
+          painel_synced INTEGER NOT NULL DEFAULT 0,
+          verified_at TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS registration_rate_limits (
           client_key TEXT PRIMARY KEY,
           count INTEGER NOT NULL,
           reset_at INTEGER NOT NULL
@@ -1398,6 +1657,341 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
       return jsonResponse({ success: true });
     }
 
+    if (pathname === "/registration/status" && method === "GET") {
+      const deviceId = sanitizeDeviceId(url.searchParams.get("device_id"));
+      if (!deviceId) {
+        return jsonResponse({ registered: false });
+      }
+      const rows = this.ctx.storage.sql
+        .exec<UserRegistrationRow>(
+          "SELECT device_id, name, email, phone, device_os, device_model, device_label, installation_number, painel_synced, verified_at, updated_at FROM user_registrations WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+      if (rows.length === 0) {
+        return jsonResponse({ registered: false });
+      }
+      const row = rows[0];
+      return jsonResponse({
+        registered: true,
+        registration: {
+          verified: true,
+          device_id: row.device_id,
+          name: row.name,
+          email: maskEmail(row.email),
+          phone: row.phone,
+          device_os: row.device_os,
+          device_model: row.device_model,
+          installation_number: row.installation_number,
+          verified_at: row.verified_at,
+        },
+      });
+    }
+
+    if (pathname === "/registration/request-code" && method === "POST") {
+      const clientKey =
+        request.headers.get("cf-connecting-ip") ||
+        (request.headers.get("x-forwarded-for") || "").split(",")[0]?.trim() ||
+        "unknown";
+      const now = Date.now();
+      const rateKey = `otp:${clientKey}`;
+      const rateRows = this.ctx.storage.sql
+        .exec<AuthAttemptRow>(
+          "SELECT client_key, count, reset_at FROM registration_rate_limits WHERE client_key = ?",
+          rateKey
+        )
+        .toArray();
+      if (rateRows.length > 0 && now <= rateRows[0].reset_at && rateRows[0].count >= REGISTRATION_MAX_REQUESTS_PER_WINDOW) {
+        return jsonResponse(
+          { error: "Muitas solicitações de código. Aguarde alguns minutos e tente novamente." },
+          429
+        );
+      }
+
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const deviceId = sanitizeDeviceId(body.device_id);
+      const name = typeof body.name === "string" ? body.name.replace(/\s+/g, " ").trim() : "";
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const rawPhone = typeof body.phone === "string" ? body.phone.trim() : "";
+      const phoneDigits = normalizePhoneDigits(rawPhone);
+      const deviceOs =
+        typeof body.device_os === "string" && body.device_os.trim()
+          ? body.device_os.trim().slice(0, 60)
+          : "Outro";
+      const deviceModel =
+        typeof body.device_model === "string" && body.device_model.trim()
+          ? body.device_model.trim().slice(0, 60)
+          : "Aparelho";
+      const deviceLabel =
+        typeof body.device_label === "string" && body.device_label.trim()
+          ? body.device_label.trim().slice(0, 80)
+          : `${deviceModel} • ${deviceOs}`.slice(0, 80);
+
+      if (!deviceId) {
+        return jsonResponse({ error: "Não foi possível identificar este aparelho." }, 400);
+      }
+      if (name.length < 3 || name.length > 100) {
+        return jsonResponse({ error: "Informe seu nome completo." }, 400);
+      }
+      if (!isValidEmail(email)) {
+        return jsonResponse({ error: "Informe um endereço de e-mail válido." }, 400);
+      }
+      if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+        return jsonResponse({ error: "Informe um número de celular válido com DDD." }, 400);
+      }
+
+      // Se este aparelho já concluiu cadastro anteriormente, libera sem reenviar código
+      const existingReg = this.ctx.storage.sql
+        .exec<UserRegistrationRow>(
+          "SELECT device_id, name, email, phone, device_os, device_model, device_label, installation_number, painel_synced, verified_at, updated_at FROM user_registrations WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+      if (existingReg.length > 0) {
+        return jsonResponse({
+          alreadyRegistered: true,
+          error: "Este aparelho já está cadastrado e confirmado.",
+        }, 409);
+      }
+
+      const existingOtpRows = this.ctx.storage.sql
+        .exec<RegistrationOtpRow>(
+          "SELECT device_id, email, name, phone, device_os, device_model, device_label, code_hash, salt, expires_at, attempts, created_at, resend_available_at FROM registration_otps WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+      if (existingOtpRows.length > 0 && now < existingOtpRows[0].resend_available_at) {
+        const waitSeconds = Math.ceil((existingOtpRows[0].resend_available_at - now) / 1000);
+        return jsonResponse(
+          {
+            error: `Aguarde ${waitSeconds}s para solicitar um novo código.`,
+            resendAfterSeconds: waitSeconds,
+          },
+          429
+        );
+      }
+
+      const phoneFormatted = formatPhoneDisplay(rawPhone);
+      const otpCode = generateOtpCode();
+      const sendResult = await sendOtpEmailViaResend(this.env, {
+        toEmail: email,
+        name,
+        code: otpCode,
+      });
+
+      if ("error" in sendResult) {
+        return jsonResponse(
+          { error: sendResult.error, code: sendResult.code },
+          sendResult.status
+        );
+      }
+
+      const saltHex = toHex(crypto.getRandomValues(new Uint8Array(16)));
+      const codeHash = await hashOtpCode(otpCode, saltHex);
+      const expiresAt = now + REGISTRATION_OTP_TTL_MS;
+      const resendAvailableAt = now + REGISTRATION_RESEND_COOLDOWN_MS;
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO registration_otps (
+          device_id, email, name, phone, device_os, device_model, device_label,
+          code_hash, salt, expires_at, attempts, created_at, resend_available_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+          email = excluded.email,
+          name = excluded.name,
+          phone = excluded.phone,
+          device_os = excluded.device_os,
+          device_model = excluded.device_model,
+          device_label = excluded.device_label,
+          code_hash = excluded.code_hash,
+          salt = excluded.salt,
+          expires_at = excluded.expires_at,
+          attempts = 0,
+          created_at = excluded.created_at,
+          resend_available_at = excluded.resend_available_at`,
+        deviceId,
+        email,
+        name,
+        phoneFormatted,
+        deviceOs,
+        deviceModel,
+        deviceLabel,
+        codeHash,
+        saltHex,
+        expiresAt,
+        now,
+        resendAvailableAt
+      );
+
+      if (rateRows.length === 0 || now > rateRows[0].reset_at) {
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO registration_rate_limits (client_key, count, reset_at) VALUES (?, ?, ?)",
+          rateKey,
+          1,
+          now + REGISTRATION_RATE_WINDOW_MS
+        );
+      } else {
+        this.ctx.storage.sql.exec(
+          "UPDATE registration_rate_limits SET count = ? WHERE client_key = ?",
+          rateRows[0].count + 1,
+          rateKey
+        );
+      }
+
+      return jsonResponse({
+        ok: true,
+        expiresInSeconds: Math.floor(REGISTRATION_OTP_TTL_MS / 1000),
+        resendAfterSeconds: Math.floor(REGISTRATION_RESEND_COOLDOWN_MS / 1000),
+        emailMasked: maskEmail(email),
+      });
+    }
+
+    if (pathname === "/registration/verify-code" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const deviceId = sanitizeDeviceId(body.device_id);
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      const code = typeof body.code === "string" ? body.code.replace(/\D/g, "").trim() : "";
+
+      if (!deviceId || !isValidEmail(email) || code.length !== 6) {
+        return jsonResponse({ error: "Informe o código de 6 dígitos enviado para o seu e-mail." }, 400);
+      }
+
+      const rows = this.ctx.storage.sql
+        .exec<RegistrationOtpRow>(
+          "SELECT device_id, email, name, phone, device_os, device_model, device_label, code_hash, salt, expires_at, attempts, created_at, resend_available_at FROM registration_otps WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+
+      if (rows.length === 0) {
+        return jsonResponse(
+          { error: "Nenhum código pendente encontrado. Solicite um novo código." },
+          404
+        );
+      }
+
+      const pending = rows[0];
+      const now = Date.now();
+
+      if (pending.email !== email) {
+        return jsonResponse(
+          { error: "O e-mail informado não corresponde ao código enviado. Solicite um novo código." },
+          400
+        );
+      }
+
+      if (now > pending.expires_at) {
+        this.ctx.storage.sql.exec("DELETE FROM registration_otps WHERE device_id = ?", deviceId);
+        return jsonResponse(
+          { error: "Este código expirou. Toque em Reenviar código para receber um novo." },
+          400
+        );
+      }
+
+      if (pending.attempts >= REGISTRATION_MAX_VERIFY_ATTEMPTS) {
+        this.ctx.storage.sql.exec("DELETE FROM registration_otps WHERE device_id = ?", deviceId);
+        return jsonResponse(
+          { error: "Número máximo de tentativas excedido. Solicite um novo código." },
+          429
+        );
+      }
+
+      const isValid = await verifyOtpCodeHash(code, pending.salt, pending.code_hash);
+      if (!isValid) {
+        const nextAttempts = pending.attempts + 1;
+        this.ctx.storage.sql.exec(
+          "UPDATE registration_otps SET attempts = ? WHERE device_id = ?",
+          nextAttempts,
+          deviceId
+        );
+        const remaining = REGISTRATION_MAX_VERIFY_ATTEMPTS - nextAttempts;
+        return jsonResponse(
+          {
+            error:
+              remaining > 0
+                ? `Código incorreto. Você ainda tem ${remaining} tentativa(s).`
+                : "Código incorreto. Limite atingido; solicite um novo código.",
+          },
+          401
+        );
+      }
+
+      // Código confirmado! Remove o OTP imediatamente para impedir reutilização
+      this.ctx.storage.sql.exec("DELETE FROM registration_otps WHERE device_id = ?", deviceId);
+
+      const verifiedAt = new Date().toISOString();
+
+      // SOMENTE agora registra a instalação no Painel Rarb Coding
+      const painelResult = await registerInstallationInPainel({
+        device_id: pending.device_id,
+        name: pending.name,
+        email: pending.email,
+        phone: pending.phone,
+        device_os: pending.device_os,
+        device_model: pending.device_model,
+        device_label: pending.device_label,
+        verified_at: verifiedAt,
+      });
+
+      this.ctx.storage.sql.exec(
+        `INSERT INTO user_registrations (
+          device_id, name, email, phone, device_os, device_model, device_label,
+          installation_number, painel_synced, verified_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+          name = excluded.name,
+          email = excluded.email,
+          phone = excluded.phone,
+          device_os = excluded.device_os,
+          device_model = excluded.device_model,
+          device_label = excluded.device_label,
+          installation_number = COALESCE(excluded.installation_number, user_registrations.installation_number),
+          painel_synced = excluded.painel_synced,
+          verified_at = excluded.verified_at,
+          updated_at = excluded.updated_at`,
+        pending.device_id,
+        pending.name,
+        pending.email,
+        pending.phone,
+        pending.device_os,
+        pending.device_model,
+        pending.device_label,
+        painelResult.installation_number,
+        painelResult.synced ? 1 : 0,
+        verifiedAt,
+        now
+      );
+
+      return jsonResponse({
+        ok: true,
+        painelSynced: painelResult.synced,
+        painel: painelResult.data,
+        registration: {
+          verified: true,
+          device_id: pending.device_id,
+          name: pending.name,
+          email: pending.email,
+          phone: pending.phone,
+          device_os: pending.device_os,
+          device_model: pending.device_model,
+          installation_number: painelResult.installation_number,
+          verified_at: verifiedAt,
+        },
+      });
+    }
+
     return jsonResponse({ error: "Rota interna não encontrada." }, 404);
   }
 }
@@ -1583,12 +2177,34 @@ export default {
         }
       }
 
+      if (pathname === "/api/registration/status" || pathname === "/registration/status") {
+        if (method === "GET") {
+          return await forwardToScheduler(env, "/registration/status", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/registration/request-code" || pathname === "/registration/request-code") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/registration/request-code", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/registration/verify-code" || pathname === "/registration/verify-code") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/registration/verify-code", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
       if (pathname === "/api/health" || pathname === "/health") {
         return jsonResponse({
           status: "ok",
           runtime: "cloudflare-worker",
           hasGeminiKey: Boolean(env?.GEMINI_API_KEY?.trim()),
           hasPushScheduler: Boolean(env?.PUSH_SCHEDULER),
+          hasEmailService: Boolean(env?.RESEND_API_KEY?.trim() && env?.EMAIL_FROM?.trim()),
         });
       }
 

@@ -4,8 +4,27 @@ export const APP_NAME = 'Agendei';
 
 const DEVICE_ID_KEY = 'rarb_device_id';
 const LICENSE_CACHE_KEY = 'rarb_licenca_agendei';
+const REGISTRATION_CACHE_KEY = 'rarb_user_registration_agendei';
 const SUPPORT_WA_CACHE_KEY = 'rarb_suporte_whatsapp_agendei';
 const PENDING_PRESENTATION_KEY = 'rarb_pending_presentation_agendei';
+
+export interface RarbDeviceInfo {
+  device_os: string;
+  device_model: string;
+  device_label: string;
+}
+
+export interface RarbUserRegistration {
+  verified: boolean;
+  device_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  installation_number: number | null;
+  verified_at: string;
+}
 
 export interface RarbLicenseCache {
   installation_number: number | null;
@@ -32,6 +51,25 @@ export interface RarbSupportResult {
   error?: string;
 }
 
+export interface RequestOtpResult {
+  ok: boolean;
+  expiresInSeconds?: number;
+  resendAfterSeconds?: number;
+  emailMasked?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface VerifyOtpResult {
+  ok: boolean;
+  registration?: RarbUserRegistration;
+  allowed?: boolean;
+  reason?: string | null;
+  installation_number?: number | null;
+  painelSynced?: boolean;
+  error?: string;
+}
+
 let memoryDeviceId: string | null = null;
 
 export function getOrCreateDeviceId(): string {
@@ -51,6 +89,88 @@ export function getOrCreateDeviceId(): string {
       memoryDeviceId = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     }
     return memoryDeviceId;
+  }
+}
+
+export function getRegistrationCache(): RarbUserRegistration | null {
+  try {
+    const raw = localStorage.getItem(REGISTRATION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.verified === true &&
+      typeof parsed.device_id === 'string' &&
+      parsed.device_id.trim()
+    ) {
+      const currentDeviceId = getOrCreateDeviceId();
+      if (parsed.device_id !== currentDeviceId) {
+        return null;
+      }
+      return parsed as RarbUserRegistration;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveRegistrationCache(registration: RarbUserRegistration): void {
+  try {
+    localStorage.setItem(REGISTRATION_CACHE_KEY, JSON.stringify(registration));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function detectDeviceInfo(): RarbDeviceInfo {
+  try {
+    const ua = navigator.userAgent || '';
+    const platform = (navigator as any).userAgentData?.platform || navigator.platform || '';
+
+    let device_os = 'Outro';
+    let device_model = 'Navegador';
+
+    const isIPad =
+      /iPad/i.test(ua) ||
+      (/Macintosh/i.test(ua) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+    const isIPhone = /iPhone/i.test(ua);
+    const isAndroid = /Android/i.test(ua);
+
+    if (isIPhone) {
+      const match = ua.match(/OS\s+(\d+)[_.](\d+)/i);
+      device_os = match ? `iOS ${match[1]}.${match[2]}` : 'iOS';
+      device_model = 'iPhone';
+    } else if (isIPad) {
+      const match = ua.match(/OS\s+(\d+)[_.](\d+)/i);
+      device_os = match ? `iPadOS ${match[1]}.${match[2]}` : 'iPadOS';
+      device_model = 'iPad';
+    } else if (isAndroid) {
+      const osMatch = ua.match(/Android\s+(\d+(?:\.\d+)?)/i);
+      device_os = osMatch ? `Android ${osMatch[1]}` : 'Android';
+      const modelMatch = ua.match(/Android\s+[\d.]+;\s*([^;)]+?)(?:\s+Build\/|\))/i);
+      const rawModel = modelMatch?.[1]?.trim() || '';
+      device_model = rawModel && rawModel.toLowerCase() !== 'k' ? rawModel.slice(0, 40) : 'Android';
+    } else if (/Windows/i.test(ua) || /Win/i.test(platform)) {
+      device_os = 'Windows';
+      device_model = 'Computador';
+    } else if (/Mac OS X|Macintosh/i.test(ua) || /Mac/i.test(platform)) {
+      device_os = 'macOS';
+      device_model = 'Mac';
+    } else if (/Linux/i.test(ua) || /Linux/i.test(platform)) {
+      device_os = 'Linux';
+      device_model = 'Computador';
+    }
+
+    const device_label = `${device_model} • ${device_os}`.slice(0, 60);
+    return { device_os, device_model, device_label };
+  } catch {
+    return {
+      device_os: 'Outro',
+      device_model: 'Aparelho',
+      device_label: 'Agendei',
+    };
   }
 }
 
@@ -165,11 +285,167 @@ async function fetchJsonWithTimeout(url: string, body: Record<string, unknown>, 
 }
 
 function getDeviceLabel(): string {
+  const reg = getRegistrationCache();
+  const info = detectDeviceInfo();
+  if (reg?.name) {
+    return `${reg.name} • ${info.device_model} (${info.device_os}) • ${reg.phone}`.slice(0, 120);
+  }
+  return `Agendei - ${info.device_label}`.slice(0, 60);
+}
+
+export async function checkServerRegistrationStatus(): Promise<{
+  checked: boolean;
+  registered: boolean;
+  registration?: RarbUserRegistration;
+}> {
+  const device_id = getOrCreateDeviceId();
   try {
-    const ua = navigator.userAgent || 'Web';
-    return `Agendei - ${ua}`.slice(0, 60);
+    const resp = await fetch(
+      `/api/registration/status?device_id=${encodeURIComponent(device_id)}`,
+      { method: 'GET', cache: 'no-store' }
+    );
+    if (!resp.ok) {
+      return { checked: false, registered: false };
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (data?.registered === true && data?.registration) {
+      const reg: RarbUserRegistration = {
+        verified: true,
+        device_id,
+        name: String(data.registration.name || ''),
+        email: String(data.registration.email || ''),
+        phone: String(data.registration.phone || ''),
+        device_os: String(data.registration.device_os || ''),
+        device_model: String(data.registration.device_model || ''),
+        installation_number:
+          typeof data.registration.installation_number === 'number'
+            ? data.registration.installation_number
+            : null,
+        verified_at: String(data.registration.verified_at || new Date().toISOString()),
+      };
+      saveRegistrationCache(reg);
+      return { checked: true, registered: true, registration: reg };
+    }
+    return { checked: true, registered: false };
   } catch {
-    return 'Agendei';
+    return { checked: false, registered: false };
+  }
+}
+
+export async function requestRegistrationCode(payload: {
+  name: string;
+  email: string;
+  phone: string;
+}): Promise<RequestOtpResult> {
+  const device_id = getOrCreateDeviceId();
+  const deviceInfo = detectDeviceInfo();
+  try {
+    const resp = await fetch('/api/registration/request-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id,
+        name: payload.name,
+        email: payload.email,
+        phone: payload.phone,
+        device_os: deviceInfo.device_os,
+        device_model: deviceInfo.device_model,
+        device_label: deviceInfo.device_label,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        ok: false,
+        error: data?.error || 'Não foi possível enviar o código de confirmação.',
+        code: data?.code,
+        resendAfterSeconds:
+          typeof data?.resendAfterSeconds === 'number' ? data.resendAfterSeconds : undefined,
+      };
+    }
+    return {
+      ok: true,
+      expiresInSeconds: typeof data?.expiresInSeconds === 'number' ? data.expiresInSeconds : 600,
+      resendAfterSeconds: typeof data?.resendAfterSeconds === 'number' ? data.resendAfterSeconds : 60,
+      emailMasked: typeof data?.emailMasked === 'string' ? data.emailMasked : undefined,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Sem conexão com a internet. Verifique sua rede e tente novamente.',
+    };
+  }
+}
+
+export async function verifyRegistrationCode(payload: {
+  email: string;
+  code: string;
+}): Promise<VerifyOtpResult> {
+  const device_id = getOrCreateDeviceId();
+  try {
+    const resp = await fetch('/api/registration/verify-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id,
+        email: payload.email,
+        code: payload.code,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.ok || !data?.registration) {
+      return {
+        ok: false,
+        error: data?.error || 'Código inválido ou expirado. Confira e tente novamente.',
+      };
+    }
+
+    const reg: RarbUserRegistration = {
+      verified: true,
+      device_id,
+      name: String(data.registration.name || ''),
+      email: String(data.registration.email || ''),
+      phone: String(data.registration.phone || ''),
+      device_os: String(data.registration.device_os || ''),
+      device_model: String(data.registration.device_model || ''),
+      installation_number:
+        typeof data.registration.installation_number === 'number'
+          ? data.registration.installation_number
+          : null,
+      verified_at: String(data.registration.verified_at || new Date().toISOString()),
+    };
+
+    saveRegistrationCache(reg);
+
+    if (typeof data?.painel?.allowed === 'boolean') {
+      const existingCache = getLicenseCache();
+      cacheSupportWhatsAppIfPresent(data.painel);
+      saveLicenseCache({
+        installation_number:
+          typeof data.registration.installation_number === 'number'
+            ? data.registration.installation_number
+            : existingCache?.installation_number ?? null,
+        verified_at: reg.verified_at,
+        offline_tolerance_days: Number(data.painel.offline_tolerance_days) || 0,
+        offline_receipt: data.painel.offline_receipt || null,
+        status: data.painel.allowed ? 'allowed' : 'locked',
+        reason: data.painel.allowed ? null : data.painel.reason || 'activation_required',
+      });
+    }
+
+    return {
+      ok: true,
+      registration: reg,
+      allowed: typeof data?.painel?.allowed === 'boolean' ? data.painel.allowed : undefined,
+      reason: data?.painel?.reason || null,
+      installation_number: reg.installation_number,
+      painelSynced: Boolean(data?.painelSynced),
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Sem conexão com a internet para confirmar o código. Tente novamente.',
+    };
   }
 }
 
@@ -184,6 +460,8 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
   const run = async (): Promise<RarbConnectResult> => {
     const device_id = getOrCreateDeviceId();
     const existingCache = getLicenseCache();
+    const reg = getRegistrationCache();
+    const deviceInfo = detectDeviceInfo();
     const accessed_at = new Date().toISOString();
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -208,6 +486,26 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
     try {
       let data: any;
 
+      const hasFullEmail = Boolean(reg?.email && !reg.email.includes('***'));
+      const userPayload = reg
+        ? {
+            user_name: reg.name,
+            ...(hasFullEmail ? { user_email: reg.email, email: reg.email } : {}),
+            user_phone: reg.phone,
+            device_os: reg.device_os || deviceInfo.device_os,
+            device_model: reg.device_model || deviceInfo.device_model,
+            name: reg.name,
+            phone: reg.phone,
+            os: reg.device_os || deviceInfo.device_os,
+            platform: reg.device_os || deviceInfo.device_os,
+          }
+        : {
+            device_os: deviceInfo.device_os,
+            device_model: deviceInfo.device_model,
+            os: deviceInfo.device_os,
+            platform: deviceInfo.device_os,
+          };
+
       // Se já temos instalação registrada e nenhum código novo foi digitado, conferimos online (heartbeat);
       // caso o aparelho ainda não esteja registrado ou um código tenha sido digitado, apresentamos em /activate.
       if (!trimmedCode && existingCache?.installation_number) {
@@ -216,6 +514,7 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
           app_name: APP_NAME,
           device_id,
           accessed_at,
+          ...userPayload,
         });
 
         if (!data?.allowed && data?.reason === 'not_registered') {
@@ -226,6 +525,7 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
             device_label: getDeviceLabel(),
             accessed_at,
             activation_code: '',
+            ...userPayload,
           });
         }
       } else {
@@ -236,6 +536,7 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
           device_label: getDeviceLabel(),
           accessed_at,
           activation_code: trimmedCode,
+          ...userPayload,
         });
       }
 

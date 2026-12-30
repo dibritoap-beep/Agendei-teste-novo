@@ -1441,5 +1441,486 @@ app.patch("/sponsors/:id", requireSponsorAdmin, handleUpdateSponsor);
 app.delete("/api/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);
 app.delete("/sponsors/:id", requireSponsorAdmin, handleDeleteSponsor);
 
+// ==================== CADASTRO NA PRIMEIRA ABERTURA (OTP POR E-MAIL) ====================
+
+const PAINEL_RARB_URL_NODE = 'https://painel-rarb-coding.railton-brito-mcp.workers.dev';
+const REG_OTP_TTL_MS = 10 * 60 * 1000;
+const REG_RESEND_COOLDOWN_MS = 60 * 1000;
+const REG_MAX_VERIFY_ATTEMPTS = 5;
+const REG_RATE_WINDOW_MS = 15 * 60 * 1000;
+const REG_MAX_REQUESTS_PER_WINDOW = 8;
+const REG_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+interface NodeRegistrationOtp {
+  device_id: string;
+  email: string;
+  name: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  device_label: string;
+  code_hash: string;
+  salt: string;
+  expires_at: number;
+  attempts: number;
+  created_at: number;
+  resend_available_at: number;
+}
+
+interface NodeUserRegistration {
+  device_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  device_label: string;
+  installation_number: number | null;
+  painel_synced: boolean;
+  verified_at: string;
+  updated_at: number;
+}
+
+interface RegistrationStoreFile {
+  registrations: Record<string, NodeUserRegistration>;
+  otps: Record<string, NodeRegistrationOtp>;
+}
+
+const REGISTRATION_STORE_DIR = path.resolve(process.cwd(), '.data');
+const REGISTRATION_STORE_FILE = path.join(REGISTRATION_STORE_DIR, 'registrations-store.json');
+const registrationRateLimits = new Map<string, { count: number; resetAt: number }>();
+
+const loadRegistrationStore = (): RegistrationStoreFile => {
+  try {
+    if (fs.existsSync(REGISTRATION_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(REGISTRATION_STORE_FILE, 'utf-8'));
+      return {
+        registrations:
+          parsed && typeof parsed.registrations === 'object' && parsed.registrations
+            ? parsed.registrations
+            : {},
+        otps: parsed && typeof parsed.otps === 'object' && parsed.otps ? parsed.otps : {},
+      };
+    }
+  } catch {
+    // ignore corrupt local preview file
+  }
+  return { registrations: {}, otps: {} };
+};
+
+const registrationStore: RegistrationStoreFile = loadRegistrationStore();
+
+const saveRegistrationStore = () => {
+  fs.mkdirSync(REGISTRATION_STORE_DIR, { recursive: true });
+  fs.writeFileSync(REGISTRATION_STORE_FILE, JSON.stringify(registrationStore, null, 2), 'utf-8');
+};
+
+const escapeHtmlNode = (input: string): string =>
+  input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const sanitizeDeviceIdNode = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().slice(0, 120);
+  return cleaned || null;
+};
+
+const maskEmailNode = (email: string): string => {
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+  if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+  return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
+};
+
+const formatPhoneDisplayNode = (raw: string): string => {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 11) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+  return raw.trim().slice(0, 24);
+};
+
+const hashOtpNode = (code: string, saltHex: string): string =>
+  crypto.createHash('sha256').update(`${saltHex}:${code}`).digest('hex');
+
+const verifyOtpNode = (code: string, saltHex: string, expectedHex: string): boolean => {
+  const actualBuf = Buffer.from(hashOtpNode(code, saltHex), 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+};
+
+const sendOtpEmailNode = async (params: {
+  toEmail: string;
+  name: string;
+  code: string;
+}): Promise<{ ok: true } | { ok: false; status: number; code?: string; error: string }> => {
+  const apiKey = (process.env.RESEND_API_KEY || '').trim();
+  const fromEmail = (process.env.EMAIL_FROM || '').trim();
+  if (!apiKey || !fromEmail) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'EMAIL_NOT_CONFIGURED',
+      error:
+        'O envio de e-mail ainda não está configurado neste servidor. Configure RESEND_API_KEY e EMAIL_FROM para enviar o código de confirmação.',
+    };
+  }
+
+  const safeName = escapeHtmlNode(params.name.split(/\s+/)[0] || params.name);
+  const safeCode = escapeHtmlNode(params.code);
+  const html = `
+    <div style="font-family: Arial, sans-serif; background-color: #0A1931; color: #FFFFFF; padding: 32px 20px;">
+      <div style="max-width: 480px; margin: 0 auto; background-color: #112240; border: 2px solid #FDD835; border-radius: 20px; padding: 28px; text-align: center;">
+        <h1 style="margin: 0 0 8px; color: #FDD835; font-size: 28px; letter-spacing: 2px;">AGENDEI</h1>
+        <p style="margin: 0 0 20px; color: #CBD5E1; font-size: 13px; text-transform: uppercase; letter-spacing: 2px;">Confirmação de Cadastro</p>
+        <p style="margin: 0 0 18px; color: #FFFFFF; font-size: 15px; line-height: 1.5;">
+          Olá, <strong>${safeName}</strong>!<br/>Use o código abaixo para confirmar seu e-mail e liberar o aplicativo neste aparelho:
+        </p>
+        <div style="display: inline-block; background-color: #0A1931; border: 2px solid #FDD835; border-radius: 14px; padding: 14px 28px; margin: 8px 0 18px;">
+          <span style="font-size: 32px; font-weight: 900; letter-spacing: 8px; color: #FDD835;">${safeCode}</span>
+        </div>
+        <p style="margin: 0; color: #94A3B8; font-size: 12px; line-height: 1.4;">
+          Este código expira em <strong>10 minutos</strong>.<br/>Se você não solicitou este cadastro, pode ignorar este e-mail.
+        </p>
+      </div>
+    </div>
+  `;
+
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [params.toEmail],
+        subject: `Seu código de confirmação do Agendei: ${params.code}`,
+        html,
+        text: `Olá, ${params.name}! Seu código de confirmação do Agendei é: ${params.code}. Ele expira em 10 minutos.`,
+      }),
+    });
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'EMAIL_SEND_FAILED',
+        error: 'Não foi possível enviar o e-mail de confirmação agora. Confira o endereço digitado e tente novamente.',
+      };
+    }
+    return { ok: true };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      code: 'EMAIL_SEND_FAILED',
+      error: 'Erro de comunicação ao enviar o e-mail de confirmação. Tente novamente em instantes.',
+    };
+  }
+};
+
+const registerInPainelNode = async (payload: {
+  device_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  device_os: string;
+  device_model: string;
+  verified_at: string;
+}) => {
+  const richLabel = `${payload.name} • ${payload.device_model} (${payload.device_os}) • ${payload.phone}`.slice(0, 120);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const resp = await fetch(`${PAINEL_RARB_URL_NODE}/api/client/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        app_slug: 'agendei',
+        app_name: 'Agendei',
+        device_id: payload.device_id,
+        device_label: richLabel,
+        accessed_at: payload.verified_at,
+        activation_code: '',
+        user_name: payload.name,
+        user_email: payload.email,
+        user_phone: payload.phone,
+        device_os: payload.device_os,
+        device_model: payload.device_model,
+        name: payload.name,
+        email: payload.email,
+        phone: payload.phone,
+        os: payload.device_os,
+        platform: payload.device_os,
+      }),
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      return { synced: false, installation_number: null, data: null };
+    }
+    const installationNumber =
+      typeof data.installation_number === 'number' ? data.installation_number : null;
+    return {
+      synced: resp.ok || typeof data.allowed === 'boolean',
+      installation_number: installationNumber,
+      data,
+    };
+  } catch {
+    return { synced: false, installation_number: null, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const handleRegistrationStatus = (req: express.Request, res: express.Response) => {
+  const deviceId = sanitizeDeviceIdNode(req.query?.device_id);
+  if (!deviceId || !registrationStore.registrations[deviceId]) {
+    res.json({ registered: false });
+    return;
+  }
+  const row = registrationStore.registrations[deviceId];
+  res.json({
+    registered: true,
+    registration: {
+      verified: true,
+      device_id: row.device_id,
+      name: row.name,
+      email: maskEmailNode(row.email),
+      phone: row.phone,
+      device_os: row.device_os,
+      device_model: row.device_model,
+      installation_number: row.installation_number,
+      verified_at: row.verified_at,
+    },
+  });
+};
+
+const handleRegistrationRequestCode = async (req: express.Request, res: express.Response) => {
+  const ipKey = req.ip || 'unknown';
+  const now = Date.now();
+  const rate = registrationRateLimits.get(ipKey);
+  if (rate && now <= rate.resetAt && rate.count >= REG_MAX_REQUESTS_PER_WINDOW) {
+    res.status(429).json({
+      error: 'Muitas solicitações de código. Aguarde alguns minutos e tente novamente.',
+    });
+    return;
+  }
+
+  const deviceId = sanitizeDeviceIdNode(req.body?.device_id);
+  const name = typeof req.body?.name === 'string' ? req.body.name.replace(/\s+/g, ' ').trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawPhone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+  const phoneDigits = rawPhone.replace(/\D/g, '');
+  const deviceOs =
+    typeof req.body?.device_os === 'string' && req.body.device_os.trim()
+      ? req.body.device_os.trim().slice(0, 60)
+      : 'Outro';
+  const deviceModel =
+    typeof req.body?.device_model === 'string' && req.body.device_model.trim()
+      ? req.body.device_model.trim().slice(0, 60)
+      : 'Aparelho';
+  const deviceLabel =
+    typeof req.body?.device_label === 'string' && req.body.device_label.trim()
+      ? req.body.device_label.trim().slice(0, 80)
+      : `${deviceModel} • ${deviceOs}`.slice(0, 80);
+
+  if (!deviceId) {
+    res.status(400).json({ error: 'Não foi possível identificar este aparelho.' });
+    return;
+  }
+  if (name.length < 3 || name.length > 100) {
+    res.status(400).json({ error: 'Informe seu nome completo.' });
+    return;
+  }
+  if (email.length < 5 || email.length > 160 || !REG_EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'Informe um endereço de e-mail válido.' });
+    return;
+  }
+  if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+    res.status(400).json({ error: 'Informe um número de celular válido com DDD.' });
+    return;
+  }
+  if (registrationStore.registrations[deviceId]) {
+    res.status(409).json({
+      alreadyRegistered: true,
+      error: 'Este aparelho já está cadastrado e confirmado.',
+    });
+    return;
+  }
+
+  const existingOtp = registrationStore.otps[deviceId];
+  if (existingOtp && now < existingOtp.resend_available_at) {
+    const waitSeconds = Math.ceil((existingOtp.resend_available_at - now) / 1000);
+    res.status(429).json({
+      error: `Aguarde ${waitSeconds}s para solicitar um novo código.`,
+      resendAfterSeconds: waitSeconds,
+    });
+    return;
+  }
+
+  const otpCode = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+  const sendResult = await sendOtpEmailNode({ toEmail: email, name, code: otpCode });
+  if ('error' in sendResult) {
+    res.status(sendResult.status).json({ error: sendResult.error, code: sendResult.code });
+    return;
+  }
+
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  registrationStore.otps[deviceId] = {
+    device_id: deviceId,
+    email,
+    name,
+    phone: formatPhoneDisplayNode(rawPhone),
+    device_os: deviceOs,
+    device_model: deviceModel,
+    device_label: deviceLabel,
+    code_hash: hashOtpNode(otpCode, saltHex),
+    salt: saltHex,
+    expires_at: now + REG_OTP_TTL_MS,
+    attempts: 0,
+    created_at: now,
+    resend_available_at: now + REG_RESEND_COOLDOWN_MS,
+  };
+  saveRegistrationStore();
+
+  if (!rate || now > rate.resetAt) {
+    registrationRateLimits.set(ipKey, { count: 1, resetAt: now + REG_RATE_WINDOW_MS });
+  } else {
+    rate.count += 1;
+  }
+
+  res.json({
+    ok: true,
+    expiresInSeconds: Math.floor(REG_OTP_TTL_MS / 1000),
+    resendAfterSeconds: Math.floor(REG_RESEND_COOLDOWN_MS / 1000),
+    emailMasked: maskEmailNode(email),
+  });
+};
+
+const handleRegistrationVerifyCode = async (req: express.Request, res: express.Response) => {
+  const deviceId = sanitizeDeviceIdNode(req.body?.device_id);
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const code = typeof req.body?.code === 'string' ? req.body.code.replace(/\D/g, '').trim() : '';
+
+  if (!deviceId || !REG_EMAIL_REGEX.test(email) || code.length !== 6) {
+    res.status(400).json({ error: 'Informe o código de 6 dígitos enviado para o seu e-mail.' });
+    return;
+  }
+
+  const pending = registrationStore.otps[deviceId];
+  if (!pending) {
+    res.status(404).json({ error: 'Nenhum código pendente encontrado. Solicite um novo código.' });
+    return;
+  }
+
+  if (pending.email !== email) {
+    res.status(400).json({
+      error: 'O e-mail informado não corresponde ao código enviado. Solicite um novo código.',
+    });
+    return;
+  }
+
+  const now = Date.now();
+  if (now > pending.expires_at) {
+    delete registrationStore.otps[deviceId];
+    saveRegistrationStore();
+    res.status(400).json({
+      error: 'Este código expirou. Toque em Reenviar código para receber um novo.',
+    });
+    return;
+  }
+
+  if (pending.attempts >= REG_MAX_VERIFY_ATTEMPTS) {
+    delete registrationStore.otps[deviceId];
+    saveRegistrationStore();
+    res.status(429).json({
+      error: 'Número máximo de tentativas excedido. Solicite um novo código.',
+    });
+    return;
+  }
+
+  if (!verifyOtpNode(code, pending.salt, pending.code_hash)) {
+    pending.attempts += 1;
+    saveRegistrationStore();
+    const remaining = REG_MAX_VERIFY_ATTEMPTS - pending.attempts;
+    res.status(401).json({
+      error:
+        remaining > 0
+          ? `Código incorreto. Você ainda tem ${remaining} tentativa(s).`
+          : 'Código incorreto. Limite atingido; solicite um novo código.',
+    });
+    return;
+  }
+
+  delete registrationStore.otps[deviceId];
+  const verifiedAt = new Date().toISOString();
+  const painelResult = await registerInPainelNode({
+    device_id: pending.device_id,
+    name: pending.name,
+    email: pending.email,
+    phone: pending.phone,
+    device_os: pending.device_os,
+    device_model: pending.device_model,
+    verified_at: verifiedAt,
+  });
+
+  registrationStore.registrations[deviceId] = {
+    device_id: pending.device_id,
+    name: pending.name,
+    email: pending.email,
+    phone: pending.phone,
+    device_os: pending.device_os,
+    device_model: pending.device_model,
+    device_label: pending.device_label,
+    installation_number: painelResult.installation_number,
+    painel_synced: painelResult.synced,
+    verified_at: verifiedAt,
+    updated_at: now,
+  };
+  saveRegistrationStore();
+
+  res.json({
+    ok: true,
+    painelSynced: painelResult.synced,
+    painel: painelResult.data,
+    registration: {
+      verified: true,
+      device_id: pending.device_id,
+      name: pending.name,
+      email: pending.email,
+      phone: pending.phone,
+      device_os: pending.device_os,
+      device_model: pending.device_model,
+      installation_number: painelResult.installation_number,
+      verified_at: verifiedAt,
+    },
+  });
+};
+
+app.get('/api/registration/status', handleRegistrationStatus);
+app.get('/registration/status', handleRegistrationStatus);
+
+app.post('/api/registration/request-code', handleRegistrationRequestCode);
+app.post('/registration/request-code', handleRegistrationRequestCode);
+
+app.post('/api/registration/verify-code', handleRegistrationVerifyCode);
+app.post('/registration/verify-code', handleRegistrationVerifyCode);
+
+
 
 

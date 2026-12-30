@@ -14,7 +14,7 @@ import { applyTheme, getSavedTheme } from '../utils/theme';
 import { getAppointmentStatusInfo } from '../utils/appointmentStatus';
 
 const RarbCodingLogo = () => (
-  <div className="flex flex-col items-center opacity-100 transition-opacity pt-24 pb-24 w-full mt-auto">
+  <div className="flex flex-col items-center opacity-100 hover:opacity-100 transition-opacity pt-24 pb-24 w-full mt-auto">
     <div className="flex items-center space-x-3 group transform scale-75 origin-top">
       <svg className="w-12 h-12 transition-transform duration-300 group-hover:scale-105" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path d="M10 12 L10 88 L52 88 C72 88 84 74 84 50 C84 26 72 12 52 12 Z" fill="none" stroke="#FFFFFF" strokeWidth="6" strokeLinejoin="round" />
@@ -24,11 +24,11 @@ const RarbCodingLogo = () => (
         <polygon points="108,24 94,40 116,44" fill="#FFFFFF" />
       </svg>
       <div className="flex flex-col text-left">
-        <span className="text-[9px] text-[var(--text-muted)] uppercase tracking-[0.3em] mb-0.5">Desenvolvido por</span>
-        <span className="text-xl font-extrabold tracking-wider font-mono text-[var(--text-main)] leading-none">
+        <span className="text-[9px] text-white uppercase tracking-[0.3em] mb-0.5">Desenvolvido por</span>
+        <span className="text-xl font-extrabold tracking-wider font-mono text-white leading-none">
           Rar<span className="text-[#00F2FE]">b</span><span className="relative inline-block border-b-2 border-[#00F2FE] pb-0.5">_CODING</span>
         </span>
-        <span className="text-[8px] tracking-[0.25em] uppercase text-[var(--text-muted)] font-mono font-semibold mt-1">Software Development</span>
+        <span className="text-[8px] tracking-[0.25em] uppercase text-white font-mono font-bold mt-1">Soluções Digitais Inteligentes</span>
       </div>
     </div>
   </div>

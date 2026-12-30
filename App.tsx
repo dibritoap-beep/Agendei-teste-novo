@@ -32,15 +32,19 @@ import { RarbCodingLogo } from './src/components/RarbCodingLogo';
 import {
   getOrCreateDeviceId,
   getLicenseCache,
+  getRegistrationCache,
+  checkServerRegistrationStatus,
   hasPendingPresentation,
   presentAppToBase,
   openSupportWhatsApp,
+  type RarbUserRegistration,
 } from './src/utils/rarbConnect';
 import { DayCardsFullscreenModal } from './src/components/DayCardsFullscreenModal';
 import { getAppointmentEndMs, getAppointmentStatusInfo } from './src/utils/appointmentStatus';
 import { formatMeetingMinutes } from './src/utils/minutesFormat';
 import { requestMicrophoneOnFirstOpen, requestMicrophoneOnInstall } from './src/utils/microphonePermission';
 import { SponsorAdminView } from './src/components/SponsorAdminView';
+import { RegistrationModal } from './src/components/RegistrationModal';
 
 const DEFAULT_REMINDERS: number[] = [1440, 120, 60];
 
@@ -321,8 +325,28 @@ const App: React.FC = () => {
   const [isOpeningSupport, setIsOpeningSupport] = useState(false);
   const [supportNotice, setSupportNotice] = useState<string | null>(null);
 
+  // Cadastro obrigatório na primeira abertura (confirmação por código no e-mail)
+  const [isRegistrationRequired, setIsRegistrationRequired] = useState<boolean>(() => {
+    return !getRegistrationCache()?.verified;
+  });
+
   useEffect(() => {
     let active = true;
+
+    if (isRegistrationRequired) {
+      checkServerRegistrationStatus().then((res) => {
+        if (!active) return;
+        if (res.registered && res.registration) {
+          if (typeof res.registration.installation_number === 'number') {
+            setRarbInstallationNumber(res.registration.installation_number);
+          }
+          setIsRegistrationRequired(false);
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }
 
     const syncWithBase = async () => {
       const result = await presentAppToBase('');
@@ -355,7 +379,29 @@ const App: React.FC = () => {
       active = false;
       window.removeEventListener('online', handleOnline);
     };
-  }, []);
+  }, [isRegistrationRequired]);
+
+  const handleRegistrationCompleted = (
+    registration: RarbUserRegistration,
+    meta: { allowed?: boolean; reason?: string | null; installation_number?: number | null }
+  ) => {
+    if (typeof meta.installation_number === 'number') {
+      setRarbInstallationNumber(meta.installation_number);
+    } else if (typeof registration.installation_number === 'number') {
+      setRarbInstallationNumber(registration.installation_number);
+    }
+
+    if (meta.allowed === true) {
+      setIsActivationLocked(false);
+      setActivationReason(null);
+      setActivationError(null);
+    } else if (meta.allowed === false) {
+      setIsActivationLocked(true);
+      setActivationReason(meta.reason || 'activation_required');
+    }
+
+    setIsRegistrationRequired(false);
+  };
 
   const handleSubmitActivationCode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1910,7 +1956,16 @@ _Enviado via AGENDEI_`.trim();
 
   return (
     <>
-      {isActivationLocked && (
+      {isRegistrationRequired && (
+        <RegistrationModal
+          topInstallBanner={topInstallBanner}
+          onRegistered={handleRegistrationCompleted}
+          onOpenSupport={handleOpenSupport}
+          isOpeningSupport={isOpeningSupport}
+        />
+      )}
+
+      {!isRegistrationRequired && isActivationLocked && (
         <div className="fixed inset-0 z-[5000] bg-[#0A1931] flex flex-col items-center justify-start sm:justify-center p-5 overflow-y-auto gap-4">
           {topInstallBanner && (
             <div className="w-full max-w-sm shrink-0">
@@ -1981,7 +2036,7 @@ _Enviado via AGENDEI_`.trim();
       )}
 
       {supportNotice && (
-        <div className="fixed bottom-24 left-4 right-4 z-[4500] max-w-md mx-auto bg-[#112240] border-2 border-[#FDD835] rounded-2xl px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+        <div className="fixed bottom-24 left-4 right-4 z-[5200] max-w-md mx-auto bg-[#112240] border-2 border-[#FDD835] rounded-2xl px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
           <p className="text-xs font-bold text-white leading-snug">{supportNotice}</p>
           <button
             type="button"
@@ -2132,7 +2187,7 @@ _Enviado via AGENDEI_`.trim();
       )}
 
     <div className="min-h-screen flex flex-col pb-44 px-4 sm:px-6 md:px-8 max-w-2xl mx-auto w-full">
-      {!isActivationLocked && topInstallBanner}
+      {!isRegistrationRequired && !isActivationLocked && topInstallBanner}
       <header className="pt-8 pb-4 flex flex-col items-center relative w-full">
         <div className="mb-3 relative">
           <div className="w-[72px] h-[72px] bg-[#1A2B4C] border-2 border-[#FDD835] rounded-full flex items-center justify-center text-white shadow-[0_0_20px_rgba(253,216,53,0.4)]">
