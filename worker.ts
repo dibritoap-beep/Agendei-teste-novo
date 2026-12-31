@@ -336,6 +336,22 @@ const sendOtpEmailViaResend = async (
   }
 };
 
+const buildRichDeviceLabel = (payload: {
+  name: string;
+  email: string;
+  phone: string;
+  device_model: string;
+  device_os: string;
+}): string => {
+  const name = payload.name.replace(/\s+/g, " ").trim().slice(0, 42);
+  const email = payload.email.trim().slice(0, 50);
+  const phone = payload.phone.trim().slice(0, 20);
+  const model = payload.device_model.trim().slice(0, 24);
+  const os = payload.device_os.trim().slice(0, 18);
+  const device = os && os !== model ? `${model} (${os})` : model || os;
+  return [name, email, phone, device].filter(Boolean).join(" | ").slice(0, 160);
+};
+
 const registerInstallationInPainel = async (payload: {
   device_id: string;
   name: string;
@@ -345,8 +361,8 @@ const registerInstallationInPainel = async (payload: {
   device_model: string;
   device_label: string;
   verified_at: string;
-}): Promise<{ synced: boolean; installation_number: number | null; data: Record<string, unknown> | null }> => {
-  const richLabel = `${payload.name} • ${payload.device_model} (${payload.device_os}) • ${payload.phone}`.slice(0, 120);
+}): Promise<{ synced: boolean; installation_number: number | null; rich_label: string; data: Record<string, unknown> | null }> => {
+  const richLabel = buildRichDeviceLabel(payload);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
   try {
@@ -378,17 +394,18 @@ const registerInstallationInPainel = async (payload: {
     try {
       data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     } catch {
-      return { synced: false, installation_number: null, data: null };
+      return { synced: false, installation_number: null, rich_label: richLabel, data: null };
     }
     const installationNumber =
       typeof data.installation_number === "number" ? data.installation_number : null;
     return {
       synced: resp.ok || typeof data.allowed === "boolean",
       installation_number: installationNumber,
+      rich_label: richLabel,
       data,
     };
   } catch {
-    return { synced: false, installation_number: null, data: null };
+    return { synced: false, installation_number: null, rich_label: richLabel, data: null };
   } finally {
     clearTimeout(timer);
   }
@@ -1683,6 +1700,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
           device_os: row.device_os,
           device_model: row.device_model,
           installation_number: row.installation_number,
+          painel_synced: Boolean(row.painel_synced),
           verified_at: row.verified_at,
         },
       });
@@ -1967,7 +1985,7 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
         pending.phone,
         pending.device_os,
         pending.device_model,
-        pending.device_label,
+        painelResult.rich_label,
         painelResult.installation_number,
         painelResult.synced ? 1 : 0,
         verifiedAt,
@@ -1987,8 +2005,83 @@ export class PushSchedulerDO extends DurableObject<WorkerEnv> {
           device_os: pending.device_os,
           device_model: pending.device_model,
           installation_number: painelResult.installation_number,
+          painel_synced: painelResult.synced,
           verified_at: verifiedAt,
         },
+      });
+    }
+
+    if (pathname === "/registration/sync-painel" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: "Corpo JSON inválido." }, 400);
+      }
+
+      const deviceId = sanitizeDeviceId(body.device_id);
+      if (!deviceId) {
+        return jsonResponse({ error: "Informe device_id." }, 400);
+      }
+
+      const rows = this.ctx.storage.sql
+        .exec<UserRegistrationRow>(
+          "SELECT device_id, name, email, phone, device_os, device_model, device_label, installation_number, painel_synced, verified_at, updated_at FROM user_registrations WHERE device_id = ?",
+          deviceId
+        )
+        .toArray();
+
+      if (rows.length === 0) {
+        return jsonResponse({ ok: false, error: "Instalação não cadastrada." }, 404);
+      }
+
+      const row = rows[0];
+      const now = Date.now();
+      const force = Boolean(body.force);
+      if (!force && row.painel_synced && now - row.updated_at < 60_000) {
+        return jsonResponse({
+          ok: true,
+          synced: true,
+          skipped: true,
+          installation_number: row.installation_number,
+        });
+      }
+
+      const nextDeviceOs =
+        typeof body.device_os === "string" && body.device_os.trim()
+          ? body.device_os.trim().slice(0, 60)
+          : row.device_os;
+      const nextDeviceModel =
+        typeof body.device_model === "string" && body.device_model.trim()
+          ? body.device_model.trim().slice(0, 60)
+          : row.device_model;
+
+      const painelResult = await registerInstallationInPainel({
+        device_id: row.device_id,
+        name: row.name,
+        email: row.email,
+        phone: row.phone,
+        device_os: nextDeviceOs,
+        device_model: nextDeviceModel,
+        device_label: row.device_label,
+        verified_at: row.verified_at,
+      });
+
+      this.ctx.storage.sql.exec(
+        "UPDATE user_registrations SET device_os = ?, device_model = ?, device_label = ?, installation_number = COALESCE(?, installation_number), painel_synced = ?, updated_at = ? WHERE device_id = ?",
+        nextDeviceOs,
+        nextDeviceModel,
+        painelResult.rich_label,
+        painelResult.installation_number,
+        painelResult.synced ? 1 : 0,
+        now,
+        row.device_id
+      );
+
+      return jsonResponse({
+        ok: true,
+        synced: painelResult.synced,
+        installation_number: painelResult.installation_number ?? row.installation_number,
       });
     }
 
@@ -2194,6 +2287,13 @@ export default {
       if (pathname === "/api/registration/verify-code" || pathname === "/registration/verify-code") {
         if (method === "POST") {
           return await forwardToScheduler(env, "/registration/verify-code", request);
+        }
+        return jsonResponse({ error: "Método não permitido." }, 405);
+      }
+
+      if (pathname === "/api/registration/sync-painel" || pathname === "/registration/sync-painel") {
+        if (method === "POST") {
+          return await forwardToScheduler(env, "/registration/sync-painel", request);
         }
         return jsonResponse({ error: "Método não permitido." }, 405);
       }

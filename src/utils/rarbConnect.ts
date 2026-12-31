@@ -23,6 +23,7 @@ export interface RarbUserRegistration {
   device_os: string;
   device_model: string;
   installation_number: number | null;
+  painel_synced?: boolean;
   verified_at: string;
 }
 
@@ -174,6 +175,40 @@ export function detectDeviceInfo(): RarbDeviceInfo {
   }
 }
 
+export async function detectDeviceInfoAsync(): Promise<RarbDeviceInfo> {
+  const base = detectDeviceInfo();
+  try {
+    const uaData = (navigator as any).userAgentData;
+    if (!uaData || typeof uaData.getHighEntropyValues !== 'function') {
+      return base;
+    }
+    const hints = await uaData.getHighEntropyValues(['model', 'platform', 'platformVersion']);
+    let device_os = base.device_os;
+    let device_model = base.device_model;
+
+    const hintPlatform = typeof hints?.platform === 'string' ? hints.platform.trim() : '';
+    const hintVersion = typeof hints?.platformVersion === 'string' ? hints.platformVersion.trim() : '';
+    const hintModel = typeof hints?.model === 'string' ? hints.model.trim() : '';
+
+    if (/android/i.test(hintPlatform)) {
+      const majorVer = hintVersion ? hintVersion.split('.')[0] : '';
+      if (majorVer && Number(majorVer) > 0) {
+        device_os = `Android ${majorVer}`;
+      } else if (!device_os.toLowerCase().includes('android')) {
+        device_os = 'Android';
+      }
+      if (hintModel) {
+        device_model = hintModel.slice(0, 40);
+      }
+    }
+
+    const device_label = `${device_model} • ${device_os}`.slice(0, 60);
+    return { device_os, device_model, device_label };
+  } catch {
+    return base;
+  }
+}
+
 export function getLicenseCache(): RarbLicenseCache | null {
   try {
     const raw = localStorage.getItem(LICENSE_CACHE_KEY);
@@ -284,13 +319,65 @@ async function fetchJsonWithTimeout(url: string, body: Record<string, unknown>, 
   }
 }
 
+function buildRichDeviceLabelClient(reg: RarbUserRegistration, info: RarbDeviceInfo): string {
+  const name = (reg.name || '').replace(/\s+/g, ' ').trim().slice(0, 42);
+  const email = reg.email && !reg.email.includes('***') ? reg.email.trim().slice(0, 50) : '';
+  const phone = (reg.phone || '').trim().slice(0, 20);
+  const model = (reg.device_model || info.device_model || '').trim().slice(0, 24);
+  const os = (reg.device_os || info.device_os || '').trim().slice(0, 18);
+  const device = os && os !== model ? `${model} (${os})` : model || os;
+  return [name, email, phone, device].filter(Boolean).join(' | ').slice(0, 160);
+}
+
 function getDeviceLabel(): string {
   const reg = getRegistrationCache();
   const info = detectDeviceInfo();
   if (reg?.name) {
-    return `${reg.name} • ${info.device_model} (${info.device_os}) • ${reg.phone}`.slice(0, 120);
+    return buildRichDeviceLabelClient(reg, info);
   }
   return `Agendei - ${info.device_label}`.slice(0, 60);
+}
+
+export async function syncVerifiedRegistrationToPainel(force = false): Promise<{
+  synced: boolean;
+  installation_number: number | null;
+}> {
+  const device_id = getOrCreateDeviceId();
+  const info = await detectDeviceInfoAsync();
+  try {
+    const resp = await fetch('/api/registration/sync-painel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id,
+        device_os: info.device_os,
+        device_model: info.device_model,
+        force,
+      }),
+    });
+    if (!resp.ok) {
+      return { synced: false, installation_number: null };
+    }
+    const data = await resp.json().catch(() => ({}));
+    const synced = Boolean(data?.synced);
+    const installation_number =
+      typeof data?.installation_number === 'number' ? data.installation_number : null;
+
+    const existing = getRegistrationCache();
+    if (existing && synced) {
+      saveRegistrationCache({
+        ...existing,
+        device_os: info.device_os || existing.device_os,
+        device_model: info.device_model || existing.device_model,
+        installation_number: installation_number ?? existing.installation_number,
+        painel_synced: true,
+      });
+    }
+
+    return { synced, installation_number };
+  } catch {
+    return { synced: false, installation_number: null };
+  }
 }
 
 export async function checkServerRegistrationStatus(): Promise<{
@@ -309,6 +396,7 @@ export async function checkServerRegistrationStatus(): Promise<{
     }
     const data = await resp.json().catch(() => ({}));
     if (data?.registered === true && data?.registration) {
+      const painelSynced = Boolean(data.registration.painel_synced);
       const reg: RarbUserRegistration = {
         verified: true,
         device_id,
@@ -321,9 +409,13 @@ export async function checkServerRegistrationStatus(): Promise<{
           typeof data.registration.installation_number === 'number'
             ? data.registration.installation_number
             : null,
+        painel_synced: painelSynced,
         verified_at: String(data.registration.verified_at || new Date().toISOString()),
       };
       saveRegistrationCache(reg);
+      if (!painelSynced) {
+        syncVerifiedRegistrationToPainel(true).catch(() => {});
+      }
       return { checked: true, registered: true, registration: reg };
     }
     return { checked: true, registered: false };
@@ -338,7 +430,7 @@ export async function requestRegistrationCode(payload: {
   phone: string;
 }): Promise<RequestOtpResult> {
   const device_id = getOrCreateDeviceId();
-  const deviceInfo = detectDeviceInfo();
+  const deviceInfo = await detectDeviceInfoAsync();
   try {
     const resp = await fetch('/api/registration/request-code', {
       method: 'POST',
@@ -412,6 +504,7 @@ export async function verifyRegistrationCode(payload: {
         typeof data.registration.installation_number === 'number'
           ? data.registration.installation_number
           : null,
+      painel_synced: Boolean(data?.painelSynced),
       verified_at: String(data.registration.verified_at || new Date().toISOString()),
     };
 
@@ -487,6 +580,9 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
       let data: any;
 
       const hasFullEmail = Boolean(reg?.email && !reg.email.includes('***'));
+      if (reg && (!hasFullEmail || reg.painel_synced === false)) {
+        syncVerifiedRegistrationToPainel(reg.painel_synced === false).catch(() => {});
+      }
       const userPayload = reg
         ? {
             user_name: reg.name,
@@ -513,6 +609,7 @@ export async function presentAppToBase(activationCode = ''): Promise<RarbConnect
           app_slug: APP_SLUG,
           app_name: APP_NAME,
           device_id,
+          device_label: getDeviceLabel(),
           accessed_at,
           ...userPayload,
         });

@@ -1630,6 +1630,22 @@ const sendOtpEmailNode = async (params: {
   }
 };
 
+const buildRichDeviceLabelNode = (payload: {
+  name: string;
+  email: string;
+  phone: string;
+  device_model: string;
+  device_os: string;
+}): string => {
+  const name = payload.name.replace(/\s+/g, ' ').trim().slice(0, 42);
+  const email = payload.email.trim().slice(0, 50);
+  const phone = payload.phone.trim().slice(0, 20);
+  const model = payload.device_model.trim().slice(0, 24);
+  const os = payload.device_os.trim().slice(0, 18);
+  const device = os && os !== model ? `${model} (${os})` : model || os;
+  return [name, email, phone, device].filter(Boolean).join(' | ').slice(0, 160);
+};
+
 const registerInPainelNode = async (payload: {
   device_id: string;
   name: string;
@@ -1639,7 +1655,7 @@ const registerInPainelNode = async (payload: {
   device_model: string;
   verified_at: string;
 }) => {
-  const richLabel = `${payload.name} • ${payload.device_model} (${payload.device_os}) • ${payload.phone}`.slice(0, 120);
+  const richLabel = buildRichDeviceLabelNode(payload);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
   try {
@@ -1671,17 +1687,18 @@ const registerInPainelNode = async (payload: {
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      return { synced: false, installation_number: null, data: null };
+      return { synced: false, installation_number: null, rich_label: richLabel, data: null };
     }
     const installationNumber =
       typeof data.installation_number === 'number' ? data.installation_number : null;
     return {
       synced: resp.ok || typeof data.allowed === 'boolean',
       installation_number: installationNumber,
+      rich_label: richLabel,
       data,
     };
   } catch {
-    return { synced: false, installation_number: null, data: null };
+    return { synced: false, installation_number: null, rich_label: richLabel, data: null };
   } finally {
     clearTimeout(timer);
   }
@@ -1705,6 +1722,7 @@ const handleRegistrationStatus = (req: express.Request, res: express.Response) =
       device_os: row.device_os,
       device_model: row.device_model,
       installation_number: row.installation_number,
+      painel_synced: Boolean(row.painel_synced),
       verified_at: row.verified_at,
     },
   });
@@ -1886,7 +1904,7 @@ const handleRegistrationVerifyCode = async (req: express.Request, res: express.R
     phone: pending.phone,
     device_os: pending.device_os,
     device_model: pending.device_model,
-    device_label: pending.device_label,
+    device_label: painelResult.rich_label,
     installation_number: painelResult.installation_number,
     painel_synced: painelResult.synced,
     verified_at: verifiedAt,
@@ -1907,8 +1925,69 @@ const handleRegistrationVerifyCode = async (req: express.Request, res: express.R
       device_os: pending.device_os,
       device_model: pending.device_model,
       installation_number: painelResult.installation_number,
+      painel_synced: painelResult.synced,
       verified_at: verifiedAt,
     },
+  });
+};
+
+const handleRegistrationSyncPainel = async (req: express.Request, res: express.Response) => {
+  const deviceId = sanitizeDeviceIdNode(req.body?.device_id);
+  if (!deviceId) {
+    res.status(400).json({ error: 'Informe device_id.' });
+    return;
+  }
+  const row = registrationStore.registrations[deviceId];
+  if (!row) {
+    res.status(404).json({ ok: false, error: 'Instalação não cadastrada.' });
+    return;
+  }
+
+  const now = Date.now();
+  const force = Boolean(req.body?.force);
+  if (!force && row.painel_synced && now - row.updated_at < 60_000) {
+    res.json({
+      ok: true,
+      synced: true,
+      skipped: true,
+      installation_number: row.installation_number,
+    });
+    return;
+  }
+
+  const nextDeviceOs =
+    typeof req.body?.device_os === 'string' && req.body.device_os.trim()
+      ? req.body.device_os.trim().slice(0, 60)
+      : row.device_os;
+  const nextDeviceModel =
+    typeof req.body?.device_model === 'string' && req.body.device_model.trim()
+      ? req.body.device_model.trim().slice(0, 60)
+      : row.device_model;
+
+  const painelResult = await registerInPainelNode({
+    device_id: row.device_id,
+    name: row.name,
+    email: row.email,
+    phone: row.phone,
+    device_os: nextDeviceOs,
+    device_model: nextDeviceModel,
+    verified_at: row.verified_at,
+  });
+
+  row.device_os = nextDeviceOs;
+  row.device_model = nextDeviceModel;
+  row.device_label = painelResult.rich_label;
+  if (typeof painelResult.installation_number === 'number') {
+    row.installation_number = painelResult.installation_number;
+  }
+  row.painel_synced = painelResult.synced;
+  row.updated_at = now;
+  saveRegistrationStore();
+
+  res.json({
+    ok: true,
+    synced: painelResult.synced,
+    installation_number: row.installation_number,
   });
 };
 
@@ -1920,6 +1999,9 @@ app.post('/registration/request-code', handleRegistrationRequestCode);
 
 app.post('/api/registration/verify-code', handleRegistrationVerifyCode);
 app.post('/registration/verify-code', handleRegistrationVerifyCode);
+
+app.post('/api/registration/sync-painel', handleRegistrationSyncPainel);
+app.post('/registration/sync-painel', handleRegistrationSyncPainel);
 
 
 
