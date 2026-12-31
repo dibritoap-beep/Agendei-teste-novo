@@ -11,7 +11,7 @@ import Markdown from 'react-markdown';
 import { db } from './src/lib/firebase';
 import { updateDoc, deleteDoc, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { 
-  NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Palette, FileText, LifeBuoy, KeyRound, MessageCircle, Lock
+  NotebookPen, Sparkles, Clock, X, Plus, ChevronRight, ChevronLeft, Check, Edit2, Trash2, LayoutGrid, Share2, Download, Bell, Home, Calendar as CalendarIcon, Settings, PhoneCall, Monitor, Info, RefreshCw, Palette, FileText, LifeBuoy, KeyRound, MessageCircle
 } from 'lucide-react';
 import { getHolidayForDate, syncHolidaysWithAppointments } from './src/utils/holidays';
 import { 
@@ -2715,22 +2715,6 @@ _Enviado via AGENDEI_`.trim();
                 </div>
              </div>
              
-             <div className="glass-panel px-5 py-3.5 rounded-2xl border border-white/5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Lock size={14} className="text-white/40 shrink-0" />
-                  <span className="text-[11px] font-bold text-white/60 uppercase tracking-wider truncate">
-                    Área do administrador
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsSponsorAdminOpen(true)}
-                  className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-white/75 hover:text-white text-[9.5px] font-black uppercase tracking-wider rounded-lg transition-all shrink-0"
-                >
-                  Acessar
-                </button>
-             </div>
-
              <div className="glass-panel p-5 rounded-2xl border-2 border-red-500/20">
                 <h3 className="text-[11px] font-black text-red-500 uppercase mb-4 tracking-widest">Zona de Perigo</h3>
                 <button onClick={() => setDeleteConfirmation({ type: 'all_data', id: 'global' })} className="w-full py-4 bg-red-500/10 text-red-500 border border-red-500/30 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-red-500 hover:text-white transition-all">Apagar Todos os Dados</button>
@@ -3227,7 +3211,7 @@ _Enviado via AGENDEI_`.trim();
         />
       )}
 
-      <RarbCodingLogo />
+      <RarbCodingLogo onSecretUnlock={() => setIsSponsorAdminOpen(true)} />
 
       {/* Bottom Navigation */}
       <nav className="fixed bottom-0 left-0 right-0 bg-black border-t border-white/10 pb-6 pt-3 px-8 flex justify-between items-center z-50 max-w-2xl mx-auto">
